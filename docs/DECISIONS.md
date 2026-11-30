@@ -6,7 +6,7 @@
 - 上流: `sandboxie-plus/Sandboxie` の `master`、HEAD `e68df2f9564c396c749dbaf122b6fb3735a439c1`（2026-11-27）
 - 公式リリースページで確認できる最新リリース表示は v1.19.1 / 5.74.1 だが、ユーザーが実際に使っているSandboxie-Plusの版は未確認。実機版との互換性を保証するものではない。
 - 最初に試した `v5.40.1` タグは2020年のSandboxie Classicコードで、SandManを含まないため破棄し、現行masterを作業基準に変更した。
-- GitHub専用連携CLIはアカウント `mitti-0326lab` として利用。公開フォーク [mitti-0326lab/Sandboxie](https://github.com/mitti-0326lab/Sandboxie) の `custom/sbxstate` にpush済み。Windows x64/x86のBuild・CTest（各4/4）とCLI smoke test成功run: [46426082833](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46426082833)。
+- GitHub専用連携CLIはアカウント `mitti-0326lab` として利用。公開フォーク [mitti-0326lab/Sandboxie](https://github.com/mitti-0326lab/Sandboxie) の `custom/sbxstate` にpush済み。最新のWindows x64/x86 Build・CTest・CLI smoke test成功run: [46429101159](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46429101159)。
 
 ## 実装範囲
 
@@ -21,7 +21,7 @@
 - Step 2の先行作業として、Windows向けASLRスパイクCLI、単一スレッドT1/T2、GUI T3のテスト対象、`/DYNAMICBASE:NO`専用T1を追加。CIでは短い計測スモークを実行し、x86/x64それぞれの成果物にツールとターゲットを含める設定にした。20回の実機測定は未実施で、結果は`docs/SPIKE_RESULT.md`と`docs/USER_TEST_STEP2_SPIKE.md`に記録。
 - 既存アーカイブAPIの回帰テストとして、既存pack出力が拒否され内容が保たれること、破損アーカイブの展開失敗後に出力先と一時ディレクトリが残らないことを追加。
 - 2026-11-30にLinux Releaseビルド、CTest（1/1）、日本語ファイル名を含むpack/verify/extract往復、0700展開先、既存展開先の拒否を確認。manifest版数・上限、target JSON構文、pack/verify合計サイズ一致、走査権限エラー、Windows禁止名・ASCII/非ASCII大小文字衝突、不可能なファイル階層の回帰テストも通過。
-- Windows Actions run [46426082833](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46426082833) でx86/x64双方のConfigure、Build、CTest（各4/4）、CLI smoke testが成功。新規メモリ取得CTestは両アーキテクチャでT1プロセスの既知メモリマーカー、取得後の正常終了、サイズ上限エラー後の再開・一時保存物除去を確認。これはCIランナー上の検証で、実機やSandboxie-Plusとの統合を確認したものではない。
+- Windows Actions run [46429101159](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46429101159) でx86/x64双方のConfigure、Build、CTest、CLI smoke testが成功。x64側はT1の既知マーカーとPAGE_NOACCESS未読ページの正確なoffset/size、通常サイズ上限と総走査数上限の拒否・一時領域除去、取得メモリの`.sbxstate` pack/verify/extract往復を検証。x86側はx64 Windows上のWoW64対象を出力前に拒否する経路を検証。これはCIランナー上のコードレベル試験であり、ネイティブx86 Windowsや実ボックスの検証ではない。
 - 2026-11-30にWindows用の限定的メモリ取得試作を追加。指定した同一ユーザー／同一セッションのプロセスを一時停止し、最大2 GiB・1万保存領域・100万走査領域までのコミット済み`MEM_PRIVATE`ページを取得して、`regions.json`と領域バイナリを新規所有者保護ディレクトリへ公開する。読めなかった領域のオフセットを記録し、x64 Windows上で32-bit AgentからWoW64対象を取得する場合は64-bit PEB/TEBを安全に除外できないためfail-closedで拒否する。アーカイブAPIとCLIは取得データを`.sbxstate`の`memory/`へ格納できる。スレッドCPU文脈、全モジュール、ハンドル、配置照合、復元は含まれず、`restore_ready:false`。Windows CIでは取得フォルダからの`.sbxstate` pack/verify/extract往復、保存マーカー、scan limit、WoW64拒否を検証する。Linux Release/CTestと合成データのCLI smoke testも通過。
 - SandManの既存API・UI・レジストリハイブ経路については `docs/ANALYSIS.md` を参照。
 

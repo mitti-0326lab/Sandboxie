@@ -2,7 +2,7 @@
 
 ## 判定
 
-メモリ復元エンジンは未実装です。初期の取得試作として、Windowsで指定プロセスを一時停止し、コミット済み`MEM_PRIVATE`ページを新しい所有者保護ディレクトリへ保存するコードと、取得データを`.sbxstate`の`memory/`へ格納する経路を追加しました。CPUスレッド文脈、全モジュール、ハンドル、アドレス配置照合、再生成・復元は含まれず、取得メタデータは`restore_ready:false`を明示します。GitHub Actions run [46426082833](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46426082833) ではWindows x86/x64のBuild、CTest（各4/4）、CLI smoke testが成功し、両アーキテクチャでT1メモリマーカーの取得と上限エラー時の後始末を含む取得テストも通過しました。これはCI試験であり、Sandboxie-Plus実機や実ボックスでの復元成功を意味しません。Windows実機のASLR計測ハーネスとT1/T2/T3テスト対象も追加済みですが、実機での20回スパイクは未実施です。G1〜G4はすべて未判定です。
+メモリ復元エンジンは未実装です。初期の取得試作として、Windowsで指定プロセスを一時停止し、コミット済み`MEM_PRIVATE`ページを新しい所有者保護ディレクトリへ保存するコードと、取得データを`.sbxstate`の`memory/`へ格納する経路を追加しました。CPUスレッド文脈、全モジュール、ハンドル、アドレス配置照合、再生成・復元は含まれず、取得メタデータは`restore_ready:false`を明示します。GitHub Actions run [46429101159](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46429101159) ではWindows x86/x64のBuild、CTest、CLI smoke testが成功しました。x64 CIはT1の既知メモリマーカーと意図的なPAGE_NOACCESSページを取得し、未読範囲のoffset/sizeを検証したうえで`.sbxstate` pack/verify/extract往復を確認しました。x86 CIはx64 Windows上のWoW64対象を安全に拒否することを確認しており、ネイティブx86 Windows上での取得・復元試験ではありません。これはCI試験であり、Sandboxie-Plus実機や実ボックスでの復元成功を意味しません。Windows実機のASLR計測ハーネスとT1/T2/T3テスト対象も追加済みですが、実機での20回スパイクは未実施です。G1〜G4はすべて未判定です。
 
 この試作をSandboxie-Plusの実ボックスへ使用してはいけません。メモリ内容は機密情報を含み得て、保存したページだけではプロセスを再開・復元できません。現時点の成果は、Tier Aアーカイブ基盤と、Windowsでビルド・テストを進めるための限定的なメモリ取得試作です。
 
@@ -10,7 +10,7 @@
 |---|---|---|---|
 | G1 | T1 x64で復元後にカウントが連続 | 未実施 | T1ターゲットは追加済み。メモリエンジンとWindows実機試験なし |
 | G2 | T2でファイル位置が継続 | 未実施 | T2ターゲットは追加済み。ハンドル復元とWindows実機試験なし |
-| G3 | T1/T2 x86(WoW64)で成功 | 未実施 | x86ターゲットは追加済み。WoW64スレッド／ハンドル処理なし |
+| G3 | T1/T2 x86(WoW64)で成功 | 未実施 | x64 Windows上の32-bit AgentによるWoW64取得は64-bit PEB/TEBを安全に除外できないため拒否。ネイティブx86 Windowsでの取得と復元は未検証 |
 | G4 | GUIテストT3の挙動記録 | 未実施 | GUIプロセス復元なし |
 
 ## 実用性の判断
