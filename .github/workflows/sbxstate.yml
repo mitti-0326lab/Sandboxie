@@ -36,6 +36,32 @@ jobs:
         run: cmake --build build/sbxstate-${{ matrix.arch }} --config Release
       - name: Test
         run: ctest --test-dir build/sbxstate-${{ matrix.arch }} -C Release --output-on-failure
+      - name: Probe self-test (unsandboxed child)
+        shell: pwsh
+        run: |
+          $probeTemp = Join-Path $env:RUNNER_TEMP "sbxstate-probe-${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force $probeTemp | Out-Null
+          $env:TEMP = $probeTemp
+          $env:TMP = $probeTemp
+          $probe = Join-Path (Get-Location) "build/sbxstate-${{ matrix.arch }}/SbxStateProbe.exe"
+          & $probe
+          if ($LASTEXITCODE -ne 0) { throw "SbxStateProbe failed with exit code $LASTEXITCODE" }
+          $reportPath = Join-Path $probeTemp "sbxprobe_result.json"
+          if (-not (Test-Path -LiteralPath $reportPath)) { throw "Probe JSON report was not created" }
+          $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
+          if ($report.format -ne "sbxstate-probe" -or $report.format_version -ne 2 -or -not $report.child_ready) { throw "Probe report has no ready child or has an unexpected format" }
+          if (-not $report.child_cleanup_success) { throw "Probe child termination was not confirmed" }
+          if (-not $report.work_directory_cleanup_success -or $report.work_directory_preserved) { throw "Probe work directory cleanup failed" }
+          if (-not $report.open_process.combined.success) { throw "OpenProcess combined-rights self-test failed" }
+          if (-not $report.apis.ReadProcessMemory.success) { throw "ReadProcessMemory self-test failed" }
+          if (-not $report.apis.VirtualQueryEx_child_allocation.success) { throw "Child memory allocation validation failed" }
+          if (-not $report.apis.ReadProcessMemory_write_backup.success) { throw "Write byte backup read failed" }
+          if (-not $report.apis.WriteProcessMemory.success -or -not $report.apis.WriteProcessMemory_restore.success) { throw "WriteProcessMemory self-test or restore failed" }
+          if (-not $report.apis.NtQueryVirtualMemory.success) { throw "NtQueryVirtualMemory self-test failed" }
+          if (-not $report.apis.NtQuerySystemInformation_SystemExtendedHandleInformation.success) { throw "NtQuerySystemInformation self-test failed" }
+          if (-not $report.apis.DuplicateHandle.success) { throw "DuplicateHandle self-test failed" }
+          if (-not $report.apis.NtSuspendProcess.success) { throw "NtSuspendProcess self-test failed" }
+          if (-not $report.apis.NtResumeProcess.success -and -not $report.apis.NtResumeProcess_retry.success) { throw "NtResumeProcess and recovery retry both failed" }
       - name: CLI smoke test
         shell: pwsh
         run: |
@@ -63,6 +89,7 @@ jobs:
           # SBXSTATE: Include the measurement utility and test targets for manual Windows validation.
           $build = "build/sbxstate-${{ matrix.arch }}"
           Copy-Item "$build/SbxState.exe" out/
+          Copy-Item "$build/SbxStateProbe.exe" out/
           Copy-Item "$build/SbxStateAslrSpike.exe" out/
           Copy-Item "$build/SbxStateTestT1.exe" out/
           Copy-Item "$build/SbxStateTestT2.exe" out/

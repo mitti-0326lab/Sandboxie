@@ -117,3 +117,9 @@ if(SBXSTATE_BUILD_TESTS)
         set_tests_properties(sbxstate_memory_snapshot PROPERTIES TIMEOUT 45)
     endif()
 endif()
+
+if(WIN32)
+    # SBXSTATE: Keep the manual same-box access probe available when unit tests are disabled.
+    add_executable(sbxstate_probe probe/sbxstate_probe.cpp)
+    set_target_properties(sbxstate_probe PROPERTIES OUTPUT_NAME "SbxStateProbe")
+endif()
