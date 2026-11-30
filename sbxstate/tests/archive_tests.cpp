@@ -1,0 +1,350 @@
+#include "sbxstate/archive.hpp"
+
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#if !defined(_WIN32) && defined(__unix__)
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+#endif
+
+#include <zstd.h>
+
+namespace fs = std::filesystem;
+
+namespace {
+int failures = 0;
+
+void Check(bool condition, const std::string& name) {
+    if (condition) std::cout << "[PASS] " << name << '\n';
+    else { std::cerr << "[FAIL] " << name << '\n'; ++failures; }
+}
+
+void PutU32(std::vector<std::uint8_t>& out, std::uint32_t value) {
+    for (unsigned i = 0; i < 4; ++i) out.push_back(static_cast<std::uint8_t>((value >> (8 * i)) & 0xff));
+}
+void PutU64(std::vector<std::uint8_t>& out, std::uint64_t value) {
+    for (unsigned i = 0; i < 8; ++i) out.push_back(static_cast<std::uint8_t>((value >> (8 * i)) & 0xff));
+}
+
+unsigned HexDigit(char c) {
+    if (c >= '0' && c <= '9') return static_cast<unsigned>(c - '0');
+    if (c >= 'a' && c <= 'f') return static_cast<unsigned>(c - 'a' + 10);
+    return static_cast<unsigned>(c - 'A' + 10);
+}
+
+void AppendDigest(std::vector<std::uint8_t>& out, const std::string& hex) {
+    for (std::size_t i = 0; i < hex.size(); i += 2) {
+        out.push_back(static_cast<std::uint8_t>((HexDigit(hex[i]) << 4) | HexDigit(hex[i + 1])));
+    }
+}
+
+void AppendRecord(std::vector<std::uint8_t>& raw, std::uint8_t kind, const std::string& path,
+                  const std::string& data, const std::string& digest) {
+    raw.push_back(kind);
+    PutU32(raw, static_cast<std::uint32_t>(path.size()));
+    PutU64(raw, static_cast<std::uint64_t>(data.size()));
+    AppendDigest(raw, digest);
+    raw.insert(raw.end(), path.begin(), path.end());
+    raw.insert(raw.end(), data.begin(), data.end());
+}
+
+bool WriteUnsupportedManifestVersionArchive(const fs::path& output) {
+    const std::string empty_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const std::string manifest = "{\"format\":\"sbxstate\",\"format_version\":10,\"created_utc\":\"\",\"box_name\":\"\",\"app_name\":\"\",\"sandboxie_version\":\"\",\"boot_id\":\"\",\"os_build\":\"\",\"bitness\":\"\",\"entries\":[{\"path\":\"target.json\",\"type\":\"file\",\"size\":0,\"sha256\":\"" + empty_digest + "\"},{\"path\":\"box\",\"type\":\"directory\",\"size\":0,\"sha256\":\"" + empty_digest + "\"}]}";
+    const std::string manifest_digest = "7fe88d3236655b29a55391e84e8ceb6647cb040aabb4ea4a8904dac64a2f5f8f";
+    std::vector<std::uint8_t> raw{'S','B','X','S','T','A','T','E'};
+    PutU32(raw, 1);
+    AppendRecord(raw, 1, "manifest.json", manifest, manifest_digest);
+    AppendRecord(raw, 1, "target.json", "", empty_digest);
+    AppendRecord(raw, 2, "box", "", empty_digest);
+    raw.push_back(0);
+    std::vector<std::uint8_t> compressed(ZSTD_compressBound(raw.size()));
+    const std::size_t size = ZSTD_compress(compressed.data(), compressed.size(), raw.data(), raw.size(), 1);
+    if (ZSTD_isError(size)) return false;
+    compressed.resize(size);
+    std::ofstream file(output, std::ios::binary);
+    if (!file) return false;
+    file.write(reinterpret_cast<const char*>(compressed.data()), static_cast<std::streamsize>(compressed.size()));
+    return static_cast<bool>(file);
+}
+
+bool WriteFileAncestorArchive(const fs::path& output) {
+    const std::string empty_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const std::string x_digest = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
+    const std::string y_digest = "a1fce4363854ff888cff4b8e7875d600c2682390412a8cf79b37d0b11148b0fa";
+    const std::string manifest = "{\"format\":\"sbxstate\",\"format_version\":1,\"created_utc\":\"\",\"box_name\":\"\",\"app_name\":\"\",\"sandboxie_version\":\"\",\"boot_id\":\"\",\"os_build\":\"\",\"bitness\":\"\",\"entries\":[{\"path\":\"target.json\",\"type\":\"file\",\"size\":0,\"sha256\":\"" + empty_digest + "\"},{\"path\":\"box\",\"type\":\"directory\",\"size\":0,\"sha256\":\"" + empty_digest + "\"},{\"path\":\"box/a\",\"type\":\"file\",\"size\":1,\"sha256\":\"" + x_digest + "\"},{\"path\":\"box/a/b\",\"type\":\"file\",\"size\":1,\"sha256\":\"" + y_digest + "\"}]}";
+    const std::string manifest_digest = "c5bd8697e920ea385c3ddfb7a5d571f543eea8dc60b1bcfbcf023c50e8104ad6";
+    std::vector<std::uint8_t> raw{'S','B','X','S','T','A','T','E'};
+    PutU32(raw, 1);
+    AppendRecord(raw, 1, "manifest.json", manifest, manifest_digest);
+    AppendRecord(raw, 1, "target.json", "", empty_digest);
+    AppendRecord(raw, 2, "box", "", empty_digest);
+    AppendRecord(raw, 1, "box/a", "x", x_digest);
+    AppendRecord(raw, 1, "box/a/b", "y", y_digest);
+    raw.push_back(0);
+    std::vector<std::uint8_t> compressed(ZSTD_compressBound(raw.size()));
+    const std::size_t size = ZSTD_compress(compressed.data(), compressed.size(), raw.data(), raw.size(), 1);
+    if (ZSTD_isError(size)) return false;
+    compressed.resize(size);
+    std::ofstream file(output, std::ios::binary);
+    if (!file) return false;
+    file.write(reinterpret_cast<const char*>(compressed.data()), static_cast<std::streamsize>(compressed.size()));
+    return static_cast<bool>(file);
+}
+
+bool WriteTraversalArchive(const fs::path& output) {
+    std::vector<std::uint8_t> raw{'S','B','X','S','T','A','T','E'};
+    PutU32(raw, 1);
+    raw.push_back(2); // directory record
+    const std::string unsafe = "../escape";
+    PutU32(raw, static_cast<std::uint32_t>(unsafe.size()));
+    PutU64(raw, 0);
+    raw.insert(raw.end(), 32, 0);
+    raw.insert(raw.end(), unsafe.begin(), unsafe.end());
+    std::vector<std::uint8_t> compressed(ZSTD_compressBound(raw.size()));
+    const std::size_t size = ZSTD_compress(compressed.data(), compressed.size(), raw.data(), raw.size(), 1);
+    if (ZSTD_isError(size)) return false;
+    compressed.resize(size);
+    std::ofstream file(output, std::ios::binary);
+    if (!file) return false;
+    file.write(reinterpret_cast<const char*>(compressed.data()), static_cast<std::streamsize>(compressed.size()));
+    return static_cast<bool>(file);
+}
+
+bool WriteInvalidTargetJsonArchive(const fs::path& output) {
+    const std::string empty_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const std::string target = "{\"x\":}";
+    const std::string target_digest = "dde93f1100e4f08c4ded6dfc33ab6ce1ac1c0c3a353f8195ae02b683f4746586";
+    const std::string manifest = "{\"format\":\"sbxstate\",\"format_version\":1,\"created_utc\":\"\",\"box_name\":\"\",\"app_name\":\"\",\"sandboxie_version\":\"\",\"boot_id\":\"\",\"os_build\":\"\",\"bitness\":\"\",\"entries\":[{\"path\":\"target.json\",\"type\":\"file\",\"size\":6,\"sha256\":\"" + target_digest + "\"},{\"path\":\"box\",\"type\":\"directory\",\"size\":0,\"sha256\":\"" + empty_digest + "\"}]}";
+    const std::string manifest_digest = "650c1e93fffa5630d0bce95cf6e1df1adda7e1a8e694bd22579a293ae394c2fc";
+    std::vector<std::uint8_t> raw{'S','B','X','S','T','A','T','E'};
+    PutU32(raw, 1);
+    AppendRecord(raw, 1, "manifest.json", manifest, manifest_digest);
+    AppendRecord(raw, 1, "target.json", target, target_digest);
+    AppendRecord(raw, 2, "box", "", empty_digest);
+    raw.push_back(0);
+    std::vector<std::uint8_t> compressed(ZSTD_compressBound(raw.size()));
+    const std::size_t size = ZSTD_compress(compressed.data(), compressed.size(), raw.data(), raw.size(), 1);
+    if (ZSTD_isError(size)) return false;
+    compressed.resize(size);
+    std::ofstream file(output, std::ios::binary);
+    if (!file) return false;
+    file.write(reinterpret_cast<const char*>(compressed.data()), static_cast<std::streamsize>(compressed.size()));
+    return static_cast<bool>(file);
+}
+
+bool WriteText(const fs::path& path, const std::string& content) {
+    std::error_code ec;
+    fs::create_directories(path.parent_path(), ec);
+    std::ofstream file(path, std::ios::binary);
+    if (!file) return false;
+    file.write(content.data(), static_cast<std::streamsize>(content.size()));
+    return static_cast<bool>(file);
+}
+
+std::string ReadText(const fs::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+}
+
+} // namespace
+
+int main() {
+    const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path root = fs::temp_directory_path() / ("sbxstate-tests-" + std::to_string(tick));
+    const fs::path source = root / "source-box";
+    const fs::path archives = root / "archives";
+    std::error_code ec;
+    fs::create_directories(source / "empty-dir", ec);
+    fs::create_directories(source / "drive" / "C" / "Users" / "Test", ec);
+    Check(!ec, "create test tree");
+    Check(WriteText(source / "drive" / "C" / "Users" / "Test" / "state.txt", "hello\nworld\n"), "write fixture");
+    Check(WriteText(source / "settings.ini", "[box]\nEnabled=y\n"), "write second fixture");
+    Check(WriteText(source / fs::u8path("日本語.txt"), "nihongo"), "write Unicode filename fixture");
+    fs::create_directories(archives, ec);
+
+    const fs::path archive = archives / "roundtrip.sbxstate";
+    sbxstate::PackOptions options;
+    options.box_name = "TestBox";
+    options.app_name = "TestApp";
+    options.target_json = "{\"executable\":\"C:/Program Files/Test/test.exe\",\"arguments\":[],\"working_directory\":\"C:/Program Files/Test\",\"environment\":{}}";
+    auto packed = sbxstate::PackDirectory(source.u8string(), archive.u8string(), options);
+    Check(packed.ok, packed.ok ? "pack state archive" : "pack state archive: " + packed.error.message);
+
+    auto verified = sbxstate::VerifyArchive(archive.u8string());
+    Check(verified.ok, verified.ok ? "verify state archive" : "verify state archive: " + verified.error.message);
+    if (verified.ok) {
+        Check(verified.value.kind == sbxstate::ArchiveKind::State, "state archive kind");
+        Check(verified.value.entries.size() >= 5, "archive contains manifest, target and box entries");
+
+        auto limited_options = options;
+        limited_options.max_total_bytes = verified.value.total_uncompressed_bytes - 1;
+        const fs::path limited_total_archive = archives / "total-limit.sbxstate";
+        auto limited_total_pack = sbxstate::PackDirectory(source.u8string(), limited_total_archive.u8string(), limited_options);
+        Check(!limited_total_pack.ok && limited_total_pack.error.code == sbxstate::ErrorCode::LimitExceeded && !fs::exists(limited_total_archive), "pack total-size limit includes manifest and target.json");
+
+        sbxstate::VerifyOptions limited_verify_options;
+        limited_verify_options.max_total_bytes = verified.value.total_uncompressed_bytes - 1;
+        auto limited_total_verify = sbxstate::VerifyArchive(archive.u8string(), limited_verify_options);
+        Check(!limited_total_verify.ok && limited_total_verify.error.code == sbxstate::ErrorCode::LimitExceeded, "verify total-size limit matches pack accounting");
+    }
+
+    const fs::path restored = root / "restored-layout";
+    auto extracted = sbxstate::ExtractArchive(archive.u8string(), restored.u8string());
+    Check(extracted.ok, extracted.ok ? "extract verified archive" : "extract verified archive: " + extracted.error.message);
+    if (extracted.ok) {
+        Check(ReadText(restored / "box" / "drive" / "C" / "Users" / "Test" / "state.txt") == "hello\nworld\n", "round-trip file contents");
+        Check(fs::is_directory(restored / "box" / "empty-dir"), "round-trip empty directory");
+        Check(ReadText(restored / "box" / fs::u8path("日本語.txt")) == "nihongo", "round-trip Unicode filename");
+        Check(fs::exists(restored / "manifest.json") && fs::exists(restored / "target.json"), "round-trip metadata files");
+#if !defined(_WIN32) && defined(__unix__)
+        struct stat destination_stat{};
+        Check(::stat(restored.c_str(), &destination_stat) == 0 && (destination_stat.st_mode & 0077) == 0, "extracted destination is owner-only");
+#endif
+    }
+
+    sbxstate::PackOptions invalid_target_options = options;
+    invalid_target_options.target_json = "{\"executable\":}";
+    const fs::path invalid_target_pack_path = archives / "invalid-target-pack.sbxstate";
+    auto invalid_target_pack = sbxstate::PackDirectory(source.u8string(), invalid_target_pack_path.u8string(), invalid_target_options);
+    Check(!invalid_target_pack.ok && invalid_target_pack.error.code == sbxstate::ErrorCode::InvalidArgument && !fs::exists(invalid_target_pack_path), "pack rejects malformed target.json");
+
+    const fs::path invalid_target_archive = archives / "invalid-target-json.sbxstate";
+    Check(WriteInvalidTargetJsonArchive(invalid_target_archive), "create invalid target.json fixture with valid checksums");
+    auto invalid_target_verify = sbxstate::VerifyArchive(invalid_target_archive.u8string());
+    Check(!invalid_target_verify.ok && invalid_target_verify.error.code == sbxstate::ErrorCode::InvalidArchive, "verify rejects malformed target.json after checksum validation");
+    const fs::path invalid_target_destination = root / "invalid-target-destination";
+    auto invalid_target_extract = sbxstate::ExtractArchive(invalid_target_archive.u8string(), invalid_target_destination.u8string());
+    Check(!invalid_target_extract.ok && invalid_target_extract.error.code == sbxstate::ErrorCode::InvalidArchive && !fs::exists(invalid_target_destination), "extract rejects malformed target.json without publishing staging");
+
+    const fs::path existing = root / "existing-destination";
+    fs::create_directories(existing, ec);
+    WriteText(existing / "sentinel.txt", "do not replace");
+    auto refused = sbxstate::ExtractArchive(archive.u8string(), existing.u8string());
+    Check(!refused.ok && refused.error.code == sbxstate::ErrorCode::DestinationExists, "refuse existing extraction destination");
+    Check(ReadText(existing / "sentinel.txt") == "do not replace", "existing destination remains untouched");
+
+    sbxstate::PackOptions baseline_options;
+    baseline_options.kind = sbxstate::ArchiveKind::Baseline;
+    baseline_options.box_name = "TestBox";
+    const fs::path baseline = archives / "installer.sbxbase";
+    auto baseline_pack = sbxstate::PackDirectory(source.u8string(), baseline.u8string(), baseline_options);
+    auto baseline_verify = baseline_pack.ok ? sbxstate::VerifyArchive(baseline.u8string()) : sbxstate::Result<sbxstate::ArchiveInfo>::Failure(baseline_pack.error);
+    Check(baseline_verify.ok && baseline_verify.value.kind == sbxstate::ArchiveKind::Baseline, "baseline archive kind and manifest");
+
+    const fs::path version10 = archives / "manifest-version-10.sbxstate";
+    Check(WriteUnsupportedManifestVersionArchive(version10), "create unsupported manifest-version fixture");
+    auto version10_result = sbxstate::VerifyArchive(version10.u8string());
+    Check(!version10_result.ok && version10_result.error.code == sbxstate::ErrorCode::UnsupportedVersion, "reject format_version 10 instead of matching its version-1 prefix");
+
+    const fs::path impossible_tree = archives / "file-as-parent.sbxstate";
+    Check(WriteFileAncestorArchive(impossible_tree), "create structurally impossible tree fixture");
+    auto impossible_tree_result = sbxstate::VerifyArchive(impossible_tree.u8string());
+    Check(!impossible_tree_result.ok && impossible_tree_result.error.code == sbxstate::ErrorCode::InvalidArchive, "reject files used as parents of child entries");
+
+    sbxstate::PackOptions small_manifest_options;
+    small_manifest_options.max_manifest_bytes = 1;
+    const fs::path limited_archive = archives / "manifest-limit.sbxstate";
+    auto limited_pack = sbxstate::PackDirectory(source.u8string(), limited_archive.u8string(), small_manifest_options);
+    Check(!limited_pack.ok && limited_pack.error.code == sbxstate::ErrorCode::LimitExceeded && !fs::exists(limited_archive), "refuse an oversized generated manifest");
+
+#ifndef _WIN32
+    const fs::path windows_invalid_source = root / "windows-invalid-name-box";
+    fs::create_directories(windows_invalid_source, ec);
+    WriteText(windows_invalid_source / "bad?.txt", "x");
+    auto invalid_name_pack = sbxstate::PackDirectory(windows_invalid_source.u8string(), (archives / "invalid-name.sbxstate").u8string());
+    Check(!invalid_name_pack.ok && invalid_name_pack.error.code == sbxstate::ErrorCode::UnsafePath, "reject Win32-invalid filename characters");
+
+    const fs::path reserved_source = root / "reserved-device-name-box";
+    fs::create_directories(reserved_source, ec);
+    WriteText(reserved_source / "COM¹.txt", "x");
+    auto reserved_name_pack = sbxstate::PackDirectory(reserved_source.u8string(), (archives / "reserved-name.sbxstate").u8string());
+    Check(!reserved_name_pack.ok && reserved_name_pack.error.code == sbxstate::ErrorCode::UnsafePath, "reject superscript Windows device aliases");
+
+    const fs::path collision_source = root / "case-collision-box";
+    fs::create_directories(collision_source, ec);
+    WriteText(collision_source / "Data.txt", "A");
+    WriteText(collision_source / "data.txt", "B");
+    auto collision_pack = sbxstate::PackDirectory(collision_source.u8string(), (archives / "case-collision.sbxstate").u8string());
+    Check(!collision_pack.ok && collision_pack.error.code == sbxstate::ErrorCode::UnsafePath, "reject case-insensitive Windows path collisions");
+
+    const fs::path unicode_collision_source = root / "unicode-case-collision-box";
+    fs::create_directories(unicode_collision_source, ec);
+    WriteText(unicode_collision_source / fs::u8path("А.txt"), "A");
+    WriteText(unicode_collision_source / fs::u8path("а.txt"), "a");
+    auto unicode_collision_pack = sbxstate::PackDirectory(unicode_collision_source.u8string(), (archives / "unicode-case-collision.sbxstate").u8string());
+    Check(!unicode_collision_pack.ok && unicode_collision_pack.error.code == sbxstate::ErrorCode::UnsafePath, "reject non-ASCII Windows case-insensitive path collisions");
+
+    const fs::path greek_collision_source = root / "greek-case-collision-box";
+    fs::create_directories(greek_collision_source, ec);
+    WriteText(greek_collision_source / fs::u8path("ΣA.txt"), "upper sigma");
+    WriteText(greek_collision_source / fs::u8path("ςa.txt"), "final sigma");
+    auto greek_collision_pack = sbxstate::PackDirectory(greek_collision_source.u8string(), (archives / "greek-case-collision.sbxstate").u8string());
+    Check(!greek_collision_pack.ok && greek_collision_pack.error.code == sbxstate::ErrorCode::UnsafePath, "fold Greek sigma variants using Windows-compatible uppercase comparison");
+#endif
+
+#if !defined(_WIN32) && defined(__unix__)
+    if (::geteuid() != 0) {
+        const fs::path restricted_source = root / "restricted-box";
+        const fs::path restricted_subdir = restricted_source / "no-read";
+        fs::create_directories(restricted_subdir, ec);
+        WriteText(restricted_subdir / "hidden.txt", "x");
+        fs::permissions(restricted_subdir, fs::perms::none, ec);
+        const fs::path partial_archive = archives / "partial-on-traversal-error.sbxstate";
+        auto restricted_pack = sbxstate::PackDirectory(restricted_source.u8string(), partial_archive.u8string());
+        fs::permissions(restricted_subdir, fs::perms::owner_all, ec);
+        Check(!restricted_pack.ok && !fs::exists(partial_archive), "fail instead of producing a partial archive after traversal error");
+    } else {
+        std::cout << "[SKIP] traversal-permission test requires a non-root account\n";
+    }
+#endif
+
+    const fs::path corrupt = archives / "corrupt.sbxstate";
+    fs::copy_file(archive, corrupt, fs::copy_options::overwrite_existing, ec);
+    if (!ec) {
+        const auto length = fs::file_size(corrupt, ec);
+        std::fstream file(corrupt, std::ios::binary | std::ios::in | std::ios::out);
+        if (file && length > 12) {
+            file.seekg(static_cast<std::streamoff>(length / 2));
+            char byte = 0;
+            file.read(&byte, 1);
+            byte = static_cast<char>(byte ^ 0x5a);
+            file.seekp(static_cast<std::streamoff>(length / 2));
+            file.write(&byte, 1);
+            file.close();
+            auto corruption = sbxstate::VerifyArchive(corrupt.u8string());
+            Check(!corruption.ok, "reject corrupted Zstandard/checksum data");
+        } else Check(false, "prepare corruption test");
+    } else Check(false, "copy archive for corruption test");
+
+    const fs::path attack = archives / "traversal.sbxstate";
+    const fs::path attack_dest = root / "attack-destination";
+    Check(WriteTraversalArchive(attack), "create traversal fixture");
+    auto traversal = sbxstate::ExtractArchive(attack.u8string(), attack_dest.u8string());
+    Check(!traversal.ok && traversal.error.code == sbxstate::ErrorCode::UnsafePath, "reject path traversal entry");
+    Check(!fs::exists(root / "escape"), "traversal did not create an escaped path");
+    Check(!fs::exists(attack_dest), "failed extraction removed staging directory");
+
+    const fs::path symlink_source = root / "symlink-box";
+    fs::create_directories(symlink_source, ec);
+    std::error_code link_ec;
+    fs::create_symlink(source / "settings.ini", symlink_source / "linked.ini", link_ec);
+    if (!link_ec) {
+        auto symlink_pack = sbxstate::PackDirectory(symlink_source.u8string(), (archives / "symlink.sbxstate").u8string());
+        Check(!symlink_pack.ok && symlink_pack.error.code == sbxstate::ErrorCode::UnsafePath, "reject symlink/reparse input");
+    } else {
+        std::cout << "[SKIP] symlink test unavailable on this host\n";
+    }
+
+    fs::remove_all(root, ec);
+    if (failures == 0) std::cout << "All sbxstate tests passed.\n";
+    return failures == 0 ? 0 : 1;
+}

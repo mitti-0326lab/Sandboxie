@@ -2,6 +2,10 @@
 All notable changes to this project will be documented in this file.
 This project adheres to [Semantic Versioning](http://semver.org/).
 
+## [Unreleased]
+
+### Added
+- added a standalone C++17 `sbxstate` Tier A archive library and CLI with Zstandard framing, SHA-256 validation, strict manifest and target JSON checks, Windows-safe path collision checks, owner-only staging, exclusive no-follow file creation, and atomic extraction to a new destination; SandMan integration and memory restoration are not included
 
 
 

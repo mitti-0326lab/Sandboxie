@@ -1,0 +1,48 @@
+name: sbxstate-core
+
+on:
+  push:
+    branches: ["custom/**"]
+    paths:
+      - "sbxstate/**"
+      - ".github/workflows/sbxstate.yml"
+  pull_request:
+    paths:
+      - "sbxstate/**"
+      - ".github/workflows/sbxstate.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: sbxstate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core-test:
+    name: Build and test (${{ matrix.arch }})
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+      - name: Configure
+        shell: pwsh
+        run: cmake -S sbxstate -B build/sbxstate-${{ matrix.arch }} -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build/sbxstate-${{ matrix.arch }} --config Release
+      - name: Test
+        run: ctest --test-dir build/sbxstate-${{ matrix.arch }} -C Release --output-on-failure
+      - name: Collect CLI
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item build/sbxstate-${{ matrix.arch }}/SbxState.exe out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbxstate-core-${{ matrix.arch }}-${{ github.sha }}
+          path: out/
+          retention-days: 14

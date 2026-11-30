@@ -1,0 +1,1588 @@
+#include "sbxstate/archive.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cctype>
+#include <cstdint>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <limits>
+#include <memory>
+#include <ostream>
+#include <random>
+#include <set>
+#include <sstream>
+#include <locale>
+#include <streambuf>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+#include <zstd.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+#include <fcntl.h>
+#include <io.h>
+#include <sddl.h>
+#include <sys/stat.h>
+#else
+#include <openssl/evp.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <linux/fs.h>
+#endif
+#endif
+
+namespace sbxstate {
+namespace {
+
+namespace fs = std::filesystem;
+constexpr std::array<std::uint8_t, 8> kMagic{{'S', 'B', 'X', 'S', 'T', 'A', 'T', 'E'}};
+constexpr std::uint32_t kFormatVersion = 1;
+constexpr std::size_t kIoChunk = 128 * 1024;
+using Digest = std::array<std::uint8_t, 32>;
+
+ErrorInfo MakeError(ErrorCode code, const std::string& message, std::int64_t native_code = 0) {
+    return ErrorInfo{code, native_code, message};
+}
+
+std::string Hex(const Digest& digest) {
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string out;
+    out.resize(digest.size() * 2);
+    for (std::size_t i = 0; i < digest.size(); ++i) {
+        out[i * 2] = digits[(digest[i] >> 4) & 0x0f];
+        out[i * 2 + 1] = digits[digest[i] & 0x0f];
+    }
+    return out;
+}
+
+class Sha256 {
+public:
+    Sha256() = default;
+    Sha256(const Sha256&) = delete;
+    Sha256& operator=(const Sha256&) = delete;
+    ~Sha256() { Close(); }
+
+    bool Init(std::int64_t& code) {
+#ifdef _WIN32
+        NTSTATUS status = BCryptOpenAlgorithmProvider(&algorithm_, BCRYPT_SHA256_ALGORITHM, nullptr, 0);
+        if (status < 0) { code = static_cast<std::int64_t>(status); return false; }
+        DWORD object_size = 0;
+        DWORD returned = 0;
+        status = BCryptGetProperty(algorithm_, BCRYPT_OBJECT_LENGTH,
+                                   reinterpret_cast<PUCHAR>(&object_size), sizeof(object_size),
+                                   &returned, 0);
+        if (status < 0) { code = static_cast<std::int64_t>(status); return false; }
+        object_.resize(object_size);
+        status = BCryptCreateHash(algorithm_, &hash_, object_.data(), object_size, nullptr, 0, 0);
+        if (status < 0) { code = static_cast<std::int64_t>(status); return false; }
+        return true;
+#else
+        context_ = EVP_MD_CTX_new();
+        if (context_ == nullptr) { code = -1; return false; }
+        if (EVP_DigestInit_ex(context_, EVP_sha256(), nullptr) != 1) { code = -1; return false; }
+        return true;
+#endif
+    }
+
+    bool Update(const std::uint8_t* data, std::size_t size, std::int64_t& code) {
+#ifdef _WIN32
+        while (size > 0) {
+            const ULONG part = static_cast<ULONG>(std::min<std::size_t>(size, std::numeric_limits<ULONG>::max()));
+            const NTSTATUS status = BCryptHashData(hash_, const_cast<PUCHAR>(data), part, 0);
+            if (status < 0) { code = static_cast<std::int64_t>(status); return false; }
+            data += part;
+            size -= part;
+        }
+        return true;
+#else
+        if (EVP_DigestUpdate(context_, data, size) != 1) { code = -1; return false; }
+        return true;
+#endif
+    }
+
+    bool Finish(Digest& digest, std::int64_t& code) {
+#ifdef _WIN32
+        const NTSTATUS status = BCryptFinishHash(hash_, digest.data(), static_cast<ULONG>(digest.size()), 0);
+        if (status < 0) { code = static_cast<std::int64_t>(status); return false; }
+        return true;
+#else
+        unsigned int length = 0;
+        if (EVP_DigestFinal_ex(context_, digest.data(), &length) != 1 || length != digest.size()) {
+            code = -1;
+            return false;
+        }
+        return true;
+#endif
+    }
+
+private:
+    void Close() noexcept {
+#ifdef _WIN32
+        if (hash_ != nullptr) { BCryptDestroyHash(hash_); hash_ = nullptr; }
+        if (algorithm_ != nullptr) { BCryptCloseAlgorithmProvider(algorithm_, 0); algorithm_ = nullptr; }
+#else
+        if (context_ != nullptr) { EVP_MD_CTX_free(context_); context_ = nullptr; }
+#endif
+    }
+#ifdef _WIN32
+    BCRYPT_ALG_HANDLE algorithm_{nullptr};
+    BCRYPT_HASH_HANDLE hash_{nullptr};
+    std::vector<UCHAR> object_;
+#else
+    EVP_MD_CTX* context_{nullptr};
+#endif
+};
+
+Result<Digest> HashBytes(const std::uint8_t* data, std::size_t size) {
+    Sha256 hash;
+    std::int64_t native = 0;
+    if (!hash.Init(native) || !hash.Update(data, size, native)) {
+        return Result<Digest>::Failure(MakeError(ErrorCode::IoError, "SHA-256初期化/更新に失敗しました", native));
+    }
+    Digest digest{};
+    if (!hash.Finish(digest, native)) {
+        return Result<Digest>::Failure(MakeError(ErrorCode::IoError, "SHA-256確定に失敗しました", native));
+    }
+    return Result<Digest>::Success(digest);
+}
+
+Result<Digest> HashFile(const fs::path& path, std::uint64_t max_bytes) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) return Result<Digest>::Failure(MakeError(ErrorCode::IoError, "ファイルを開けません: " + path.u8string()));
+    Sha256 hash;
+    std::int64_t native = 0;
+    if (!hash.Init(native)) return Result<Digest>::Failure(MakeError(ErrorCode::IoError, "SHA-256初期化に失敗しました", native));
+    std::array<std::uint8_t, kIoChunk> buffer{};
+    std::uint64_t total = 0;
+    while (input) {
+        input.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
+        const auto got = input.gcount();
+        if (got < 0) return Result<Digest>::Failure(MakeError(ErrorCode::IoError, "ファイル読取に失敗しました: " + path.u8string()));
+        const auto amount = static_cast<std::size_t>(got);
+        if (amount == 0) break;
+        if (total > max_bytes || static_cast<std::uint64_t>(amount) > max_bytes - total) {
+            return Result<Digest>::Failure(MakeError(ErrorCode::LimitExceeded, "ファイルサイズ上限を超えました: " + path.u8string()));
+        }
+        total += amount;
+        if (!hash.Update(buffer.data(), amount, native)) {
+            return Result<Digest>::Failure(MakeError(ErrorCode::IoError, "SHA-256更新に失敗しました", native));
+        }
+    }
+    if (!input.eof()) return Result<Digest>::Failure(MakeError(ErrorCode::IoError, "ファイル読取に失敗しました: " + path.u8string()));
+    Digest digest{};
+    if (!hash.Finish(digest, native)) return Result<Digest>::Failure(MakeError(ErrorCode::IoError, "SHA-256確定に失敗しました", native));
+    return Result<Digest>::Success(digest);
+}
+
+bool IsValidUtf8(std::string_view text) {
+    std::size_t i = 0;
+    while (i < text.size()) {
+        const auto c = static_cast<unsigned char>(text[i]);
+        if (c <= 0x7f) { ++i; continue; }
+        std::size_t n = 0;
+        std::uint32_t value = 0;
+        if ((c & 0xe0) == 0xc0) { n = 2; value = c & 0x1f; }
+        else if ((c & 0xf0) == 0xe0) { n = 3; value = c & 0x0f; }
+        else if ((c & 0xf8) == 0xf0) { n = 4; value = c & 0x07; }
+        else return false;
+        if (i + n > text.size()) return false;
+        for (std::size_t j = 1; j < n; ++j) {
+            const auto next = static_cast<unsigned char>(text[i + j]);
+            if ((next & 0xc0) != 0x80) return false;
+            value = (value << 6) | (next & 0x3f);
+        }
+        if ((n == 2 && value < 0x80) || (n == 3 && value < 0x800) ||
+            (n == 4 && value < 0x10000) || value > 0x10ffff ||
+            (value >= 0xd800 && value <= 0xdfff)) return false;
+        i += n;
+    }
+    return true;
+}
+
+bool DecodeUtf8CodePoint(std::string_view text, std::size_t& offset, std::uint32_t& codepoint) {
+    if (offset >= text.size()) return false;
+    const auto first = static_cast<unsigned char>(text[offset++]);
+    if (first < 0x80) { codepoint = first; return true; }
+    std::size_t count = 0;
+    if ((first & 0xe0) == 0xc0) { count = 1; codepoint = first & 0x1f; }
+    else if ((first & 0xf0) == 0xe0) { count = 2; codepoint = first & 0x0f; }
+    else if ((first & 0xf8) == 0xf0) { count = 3; codepoint = first & 0x07; }
+    else return false;
+    if (offset + count > text.size()) return false;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto next = static_cast<unsigned char>(text[offset++]);
+        if ((next & 0xc0) != 0x80) return false;
+        codepoint = (codepoint << 6) | (next & 0x3f);
+    }
+    return true;
+}
+
+bool IsReservedWindowsName(const std::string& component) {
+    std::string base = component.substr(0, component.find('.'));
+    std::transform(base.begin(), base.end(), base.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    if (base == "CON" || base == "PRN" || base == "AUX" || base == "NUL") return true;
+    if (base.size() == 4 && (base.rfind("COM", 0) == 0 || base.rfind("LPT", 0) == 0) &&
+        base[3] >= '1' && base[3] <= '9') return true;
+    if (base == "COM\xC2\xB9" || base == "COM\xC2\xB2" || base == "COM\xC2\xB3" ||
+        base == "LPT\xC2\xB9" || base == "LPT\xC2\xB2" || base == "LPT\xC2\xB3") return true;
+    return false;
+}
+
+bool IsSafeRelativePath(const std::string& value, std::uint32_t max_path_bytes) {
+    if (value.empty() || value.size() > max_path_bytes || !IsValidUtf8(value)) return false;
+    if (value.front() == '/' || value.find('\\') != std::string::npos || value.find(':') != std::string::npos) return false;
+    if (value.find('\0') != std::string::npos) return false;
+    std::size_t start = 0;
+    while (start <= value.size()) {
+        const std::size_t end = value.find('/', start);
+        const std::size_t stop = (end == std::string::npos) ? value.size() : end;
+        const std::string component = value.substr(start, stop - start);
+        if (component.empty() || component == "." || component == ".." ||
+            component.back() == '.' || component.back() == ' ' || IsReservedWindowsName(component)) return false;
+        for (unsigned char c : component) {
+            if (c < 0x20 || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*') return false;
+        }
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    return true;
+}
+
+#ifdef _WIN32
+using PathKey = std::wstring;
+bool MakeWindowsPathKey(const std::string& value, PathKey& key) {
+    if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) return false;
+    const int input_length = static_cast<int>(value.size());
+    const int wide_length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), input_length, nullptr, 0);
+    if (wide_length <= 0) return false;
+    std::wstring wide(static_cast<std::size_t>(wide_length), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), input_length, wide.data(), wide_length) != wide_length) return false;
+    key = std::move(wide);
+    return true;
+}
+struct PathKeyLess {
+    bool operator()(const PathKey& left, const PathKey& right) const noexcept {
+        const int result = CompareStringOrdinal(left.data(), static_cast<int>(left.size()),
+                                                right.data(), static_cast<int>(right.size()), TRUE);
+        if (result == CSTR_LESS_THAN) return true;
+        if (result == CSTR_EQUAL || result == CSTR_GREATER_THAN) return false;
+        return left < right;
+    }
+};
+#else
+using PathKey = std::wstring;
+bool MakeWindowsPathKey(const std::string& value, PathKey& key) {
+    static const std::locale unicode_locale = [] {
+        try { return std::locale("C.UTF-8"); }
+        catch (const std::runtime_error&) {
+            try { return std::locale("C.utf8"); }
+            catch (const std::runtime_error&) { return std::locale::classic(); }
+        }
+    }();
+    const bool has_unicode_locale = unicode_locale.name() != "C";
+    key.clear();
+    std::size_t offset = 0;
+    while (offset < value.size()) {
+        std::uint32_t codepoint = 0;
+        if (!DecodeUtf8CodePoint(value, offset, codepoint)) return false;
+        if (codepoint > static_cast<std::uint32_t>(std::numeric_limits<wchar_t>::max())) return false;
+        if (codepoint < 0x80) {
+            if (codepoint >= 'a' && codepoint <= 'z') codepoint -= 'a' - 'A';
+            key.push_back(static_cast<wchar_t>(codepoint));
+        } else {
+            if (!has_unicode_locale) return false;
+            const auto& facet = std::use_facet<std::ctype<wchar_t>>(unicode_locale);
+            key.push_back(facet.toupper(static_cast<wchar_t>(codepoint)));
+        }
+    }
+    return true;
+}
+struct PathKeyLess {
+    bool operator()(const PathKey& left, const PathKey& right) const noexcept { return left < right; }
+};
+#endif
+
+std::string JsonEscape(std::string_view value) {
+    std::ostringstream out;
+    for (unsigned char c : value) {
+        switch (c) {
+        case '"': out << "\\\""; break;
+        case '\\': out << "\\\\"; break;
+        case '\b': out << "\\b"; break;
+        case '\f': out << "\\f"; break;
+        case '\n': out << "\\n"; break;
+        case '\r': out << "\\r"; break;
+        case '\t': out << "\\t"; break;
+        default:
+            if (c < 0x20) {
+                out << "\\u" << std::hex << std::setw(4) << std::setfill('0') << static_cast<unsigned int>(c) << std::dec;
+            } else out << static_cast<char>(c);
+        }
+    }
+    return out.str();
+}
+
+std::string UtcNow() {
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t time = std::chrono::system_clock::to_time_t(now);
+    std::tm tm{};
+#ifdef _WIN32
+    gmtime_s(&tm, &time);
+#else
+    gmtime_r(&time, &tm);
+#endif
+    std::ostringstream out;
+    out << std::put_time(&tm, "%Y-%m-%dT%H:%M:%SZ");
+    return out.str();
+}
+
+struct Entry {
+    std::string path;
+    fs::path source;
+    std::uint64_t size{0};
+    bool directory{false};
+    Digest digest{};
+    std::string inline_data;
+};
+
+Digest EmptyDigest() {
+    auto result = HashBytes(nullptr, 0);
+    return result.ok ? result.value : Digest{};
+}
+
+bool HasReparsePoint(const fs::path& path) {
+#ifdef _WIN32
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+    std::error_code ec;
+    const auto status = fs::symlink_status(path, ec);
+    return ec || fs::is_symlink(status);
+#endif
+}
+
+std::string ToUtf8(const fs::path& path) {
+#if defined(_WIN32) && defined(_MSC_VER)
+    return path.u8string();
+#else
+    return path.generic_u8string();
+#endif
+}
+
+std::string FormatManifest(const PackOptions& options, const std::vector<Entry>& entries) {
+    const std::string format = options.kind == ArchiveKind::State ? "sbxstate" : "sbxbase";
+    std::ostringstream out;
+    out << "{\"format\":\"" << format << "\",\"format_version\":" << kFormatVersion
+        << ",\"created_utc\":\"" << UtcNow() << "\",\"box_name\":\"" << JsonEscape(options.box_name)
+        << "\",\"app_name\":\"" << JsonEscape(options.app_name)
+        << "\",\"sandboxie_version\":\"" << JsonEscape(options.sandboxie_version)
+        << "\",\"boot_id\":\"" << JsonEscape(options.boot_id)
+        << "\",\"os_build\":\"" << JsonEscape(options.os_build)
+        << "\",\"bitness\":\"" << JsonEscape(options.bitness) << "\",\"entries\":[";
+    bool first = true;
+    Entry target;
+    target.path = "target.json";
+    target.inline_data = options.target_json;
+    const auto target_digest = HashBytes(reinterpret_cast<const std::uint8_t*>(target.inline_data.data()), target.inline_data.size());
+    target.digest = target_digest.ok ? target_digest.value : Digest{};
+    target.size = target.inline_data.size();
+    auto emit = [&out, &first](const Entry& entry) {
+        if (!first) out << ',';
+        first = false;
+        out << "{\"path\":\"" << JsonEscape(entry.path) << "\",\"type\":\""
+            << (entry.directory ? "directory" : "file") << "\",\"size\":" << entry.size
+            << ",\"sha256\":\"" << Hex(entry.digest) << "\"}";
+    };
+    emit(target);
+    for (const auto& entry : entries) emit(entry);
+    out << "]}";
+    return out.str();
+}
+
+class ZstdWriter {
+public:
+    ZstdWriter(std::ostream& output, int level) : output_(output), context_(ZSTD_createCStream()) {
+        if (context_ == nullptr) { error_ = "Zstandard圧縮コンテキストを作成できません"; return; }
+        size_t rc = ZSTD_CCtx_setParameter(context_, ZSTD_c_compressionLevel, level);
+        if (ZSTD_isError(rc)) { error_ = ZSTD_getErrorName(rc); return; }
+        rc = ZSTD_CCtx_setParameter(context_, ZSTD_c_checksumFlag, 1);
+        if (ZSTD_isError(rc)) { error_ = ZSTD_getErrorName(rc); return; }
+        rc = ZSTD_CCtx_setParameter(context_, ZSTD_c_contentSizeFlag, 0);
+        if (ZSTD_isError(rc)) { error_ = ZSTD_getErrorName(rc); return; }
+        rc = ZSTD_initCStream(context_, level);
+        if (ZSTD_isError(rc)) { error_ = ZSTD_getErrorName(rc); return; }
+        buffer_.resize(ZSTD_CStreamOutSize());
+        ready_ = true;
+    }
+    ~ZstdWriter() { if (context_ != nullptr) ZSTD_freeCStream(context_); }
+    bool Ready() const noexcept { return ready_; }
+    const std::string& Error() const noexcept { return error_; }
+
+    bool Write(const void* data, std::size_t size) {
+        if (!ready_) return false;
+        ZSTD_inBuffer input{data, size, 0};
+        while (input.pos < input.size) {
+            ZSTD_outBuffer output{buffer_.data(), buffer_.size(), 0};
+            const size_t rc = ZSTD_compressStream2(context_, &output, &input, ZSTD_e_continue);
+            if (ZSTD_isError(rc)) { error_ = ZSTD_getErrorName(rc); return false; }
+            if (!Flush(output.pos)) return false;
+        }
+        return true;
+    }
+
+    bool Finish() {
+        if (!ready_) return false;
+        ZSTD_inBuffer input{nullptr, 0, 0};
+        size_t remaining = 1;
+        while (remaining != 0) {
+            ZSTD_outBuffer output{buffer_.data(), buffer_.size(), 0};
+            remaining = ZSTD_compressStream2(context_, &output, &input, ZSTD_e_end);
+            if (ZSTD_isError(remaining)) { error_ = ZSTD_getErrorName(remaining); return false; }
+            if (!Flush(output.pos)) return false;
+        }
+        return true;
+    }
+private:
+    bool Flush(std::size_t size) {
+        if (size == 0) return true;
+        output_.write(reinterpret_cast<const char*>(buffer_.data()), static_cast<std::streamsize>(size));
+        if (!output_) { error_ = "圧縮アーカイブへの書き込みに失敗しました"; return false; }
+        return true;
+    }
+    std::ostream& output_;
+    ZSTD_CStream* context_{nullptr};
+    std::vector<char> buffer_;
+    std::string error_;
+    bool ready_{false};
+};
+
+class ZstdReader {
+public:
+    explicit ZstdReader(const fs::path& path) : input_(path, std::ios::binary), context_(ZSTD_createDStream()) {
+        if (!input_) { error_ = "アーカイブを開けません: " + path.u8string(); return; }
+        if (context_ == nullptr) { error_ = "Zstandard展開コンテキストを作成できません"; return; }
+        const size_t rc = ZSTD_initDStream(context_);
+        if (ZSTD_isError(rc)) { error_ = ZSTD_getErrorName(rc); return; }
+        input_buffer_.resize(ZSTD_DStreamInSize());
+        output_buffer_.resize(ZSTD_DStreamOutSize());
+        ready_ = true;
+    }
+    ~ZstdReader() { if (context_ != nullptr) ZSTD_freeDStream(context_); }
+    bool Ready() const noexcept { return ready_; }
+    const std::string& Error() const noexcept { return error_; }
+
+    Result<void> ReadExact(std::uint8_t* destination, std::size_t size) {
+        std::size_t copied = 0;
+        while (copied < size) {
+            if (output_pos_ == output_size_) {
+                auto fill = Fill();
+                if (!fill.ok) return fill;
+                if (output_pos_ == output_size_) {
+                    return Result<void>::Failure(MakeError(ErrorCode::DecompressionError, "圧縮フレームが途中で終了しました"));
+                }
+            }
+            const std::size_t amount = std::min(size - copied, output_size_ - output_pos_);
+            std::memcpy(destination + copied, output_buffer_.data() + output_pos_, amount);
+            copied += amount;
+            output_pos_ += amount;
+        }
+        return Result<void>::Success();
+    }
+
+    Result<bool> HasMoreUncompressed() {
+        if (output_pos_ < output_size_) return Result<bool>::Success(true);
+        auto fill = Fill();
+        if (!fill.ok) return Result<bool>::Failure(fill.error);
+        return Result<bool>::Success(output_pos_ < output_size_);
+    }
+
+    Result<void> EnsureCleanEnd() {
+        auto more = HasMoreUncompressed();
+        if (!more.ok) return Result<void>::Failure(more.error);
+        if (more.value) return Result<void>::Failure(MakeError(ErrorCode::InvalidArchive, "終了マーカーの後に余分なデータがあります"));
+        if (!frame_ended_) return Result<void>::Failure(MakeError(ErrorCode::DecompressionError, "Zstandardフレームが完了していません"));
+        if (input_pos_ < input_size_) return Result<void>::Failure(MakeError(ErrorCode::InvalidArchive, "圧縮フレームの後ろにデータがあります"));
+        char trailing = 0;
+        input_.read(&trailing, 1);
+        if (input_.gcount() != 0) return Result<void>::Failure(MakeError(ErrorCode::InvalidArchive, "圧縮フレームの後ろにデータがあります"));
+        if (!input_.eof()) return Result<void>::Failure(MakeError(ErrorCode::IoError, "アーカイブ末尾の確認に失敗しました"));
+        return Result<void>::Success();
+    }
+
+private:
+    Result<void> Fill() {
+        output_pos_ = 0;
+        output_size_ = 0;
+        while (output_size_ == 0 && !frame_ended_) {
+            if (input_pos_ == input_size_) {
+                input_.read(reinterpret_cast<char*>(input_buffer_.data()), static_cast<std::streamsize>(input_buffer_.size()));
+                const auto got = input_.gcount();
+                if (got <= 0) return Result<void>::Failure(MakeError(ErrorCode::DecompressionError, "圧縮データが途中で終わりました"));
+                input_pos_ = 0;
+                input_size_ = static_cast<std::size_t>(got);
+            }
+            ZSTD_inBuffer input{input_buffer_.data(), input_size_, input_pos_};
+            ZSTD_outBuffer output{output_buffer_.data(), output_buffer_.size(), 0};
+            const size_t rc = ZSTD_decompressStream(context_, &output, &input);
+            input_pos_ = input.pos;
+            output_size_ = output.pos;
+            if (ZSTD_isError(rc)) return Result<void>::Failure(MakeError(ErrorCode::DecompressionError, ZSTD_getErrorName(rc)));
+            if (rc == 0) frame_ended_ = true;
+            if (output_size_ == 0 && !frame_ended_ && input_pos_ == input_size_ && input_.eof()) {
+                return Result<void>::Failure(MakeError(ErrorCode::DecompressionError, "圧縮フレームが途中で終わりました"));
+            }
+        }
+        return Result<void>::Success();
+    }
+    std::ifstream input_;
+    ZSTD_DStream* context_{nullptr};
+    std::vector<std::uint8_t> input_buffer_;
+    std::vector<std::uint8_t> output_buffer_;
+    std::size_t input_pos_{0};
+    std::size_t input_size_{0};
+    std::size_t output_pos_{0};
+    std::size_t output_size_{0};
+    std::string error_;
+    bool ready_{false};
+    bool frame_ended_{false};
+};
+
+void PutU32(std::uint8_t* out, std::uint32_t value) {
+    for (unsigned i = 0; i < 4; ++i) out[i] = static_cast<std::uint8_t>((value >> (8 * i)) & 0xff);
+}
+void PutU64(std::uint8_t* out, std::uint64_t value) {
+    for (unsigned i = 0; i < 8; ++i) out[i] = static_cast<std::uint8_t>((value >> (8 * i)) & 0xff);
+}
+std::uint32_t GetU32(const std::uint8_t* in) {
+    std::uint32_t value = 0;
+    for (unsigned i = 0; i < 4; ++i) value |= static_cast<std::uint32_t>(in[i]) << (8 * i);
+    return value;
+}
+std::uint64_t GetU64(const std::uint8_t* in) {
+    std::uint64_t value = 0;
+    for (unsigned i = 0; i < 8; ++i) value |= static_cast<std::uint64_t>(in[i]) << (8 * i);
+    return value;
+}
+
+bool WriteRecordHeader(ZstdWriter& writer, std::uint8_t kind, const Entry& entry) {
+    if (entry.path.size() > std::numeric_limits<std::uint32_t>::max()) return false;
+    std::array<std::uint8_t, 13> fixed{};
+    fixed[0] = kind;
+    PutU32(fixed.data() + 1, static_cast<std::uint32_t>(entry.path.size()));
+    PutU64(fixed.data() + 5, entry.size);
+    return writer.Write(fixed.data(), fixed.size()) && writer.Write(entry.digest.data(), entry.digest.size()) &&
+           writer.Write(entry.path.data(), entry.path.size());
+}
+
+std::string RandomSuffix() {
+    static std::mt19937_64 generator(std::random_device{}());
+    std::ostringstream out;
+    out << ".sbxstate-tmp-" << std::hex << generator();
+    return out.str();
+}
+
+class ExclusiveFileBuffer final : public std::streambuf {
+public:
+    ExclusiveFileBuffer() = default;
+    ExclusiveFileBuffer(const ExclusiveFileBuffer&) = delete;
+    ExclusiveFileBuffer& operator=(const ExclusiveFileBuffer&) = delete;
+    ~ExclusiveFileBuffer() override { Close(); }
+
+    bool Open(const fs::path& path, std::error_code& ec) {
+#ifdef _WIN32
+        const HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS) ec = std::make_error_code(std::errc::file_exists);
+            else ec = std::error_code(static_cast<int>(error), std::system_category());
+            return false;
+        }
+        fd_ = ::_open_osfhandle(reinterpret_cast<std::intptr_t>(handle), _O_WRONLY | _O_BINARY);
+        if (fd_ < 0) {
+            const int error = errno;
+            CloseHandle(handle);
+            ec = std::error_code(error, std::generic_category());
+            return false;
+        }
+#else
+        int flags = O_WRONLY | O_CREAT | O_EXCL;
+#ifdef O_CLOEXEC
+        flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+        flags |= O_NOFOLLOW;
+#endif
+        fd_ = ::open(path.c_str(), flags, 0600);
+#endif
+        if (fd_ < 0) {
+            ec = std::error_code(errno, std::generic_category());
+            return false;
+        }
+        ec.clear();
+        return true;
+    }
+
+    bool Close() noexcept {
+        if (fd_ < 0) return true;
+        const int fd = std::exchange(fd_, -1);
+#ifdef _WIN32
+        return ::_close(fd) == 0;
+#else
+        return ::close(fd) == 0;
+#endif
+    }
+
+protected:
+    std::streamsize xsputn(const char* data, std::streamsize count) override {
+        if (fd_ < 0 || count <= 0) return 0;
+        const std::streamsize requested = count;
+        while (count > 0) {
+#ifdef _WIN32
+            const unsigned int chunk = static_cast<unsigned int>(std::min<std::streamsize>(count, std::numeric_limits<int>::max()));
+            const int written = ::_write(fd_, data, chunk);
+#else
+            const ssize_t written = ::write(fd_, data, static_cast<std::size_t>(count));
+#endif
+            if (written < 0 && errno == EINTR) continue;
+            if (written <= 0) return requested - count;
+            data += written;
+            count -= static_cast<std::streamsize>(written);
+        }
+        return requested;
+    }
+
+    int_type overflow(int_type ch) override {
+        if (traits_type::eq_int_type(ch, traits_type::eof())) return traits_type::not_eof(ch);
+        const char value = traits_type::to_char_type(ch);
+        return xsputn(&value, 1) == 1 ? ch : traits_type::eof();
+    }
+
+    int sync() override {
+        if (fd_ < 0) return -1;
+#ifdef _WIN32
+        return ::_commit(fd_) == 0 ? 0 : -1;
+#else
+        return ::fsync(fd_) == 0 ? 0 : -1;
+#endif
+    }
+
+private:
+    int fd_{-1};
+};
+
+class ExclusiveOutputFile {
+public:
+    ExclusiveOutputFile() : stream_(&buffer_) {}
+    ExclusiveOutputFile(const ExclusiveOutputFile&) = delete;
+    ExclusiveOutputFile& operator=(const ExclusiveOutputFile&) = delete;
+
+    bool Open(const fs::path& path, std::error_code& ec) { return buffer_.Open(path, ec); }
+    std::ostream& Stream() noexcept { return stream_; }
+    bool Close() {
+        stream_.flush();
+        const bool flush_ok = static_cast<bool>(stream_);
+        const bool close_ok = buffer_.Close();
+        if (!close_ok) stream_.setstate(std::ios::badbit);
+        return flush_ok && close_ok;
+    }
+
+private:
+    ExclusiveFileBuffer buffer_;
+    std::ostream stream_;
+};
+
+bool CreatePrivateDirectory(const fs::path& path, std::error_code& ec) {
+#ifdef _WIN32
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;OICI;FA;;;OW)", SDDL_REVISION_1, &descriptor, nullptr)) {
+        ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+        return false;
+    }
+    SECURITY_ATTRIBUTES attributes{};
+    attributes.nLength = sizeof(attributes);
+    attributes.lpSecurityDescriptor = descriptor;
+    attributes.bInheritHandle = FALSE;
+    const BOOL created = CreateDirectoryW(path.c_str(), &attributes);
+    const DWORD error = created ? ERROR_SUCCESS : GetLastError();
+    LocalFree(descriptor);
+    if (!created) {
+        if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) ec = std::make_error_code(std::errc::file_exists);
+        else ec = std::error_code(static_cast<int>(error), std::system_category());
+        return false;
+    }
+    ec.clear();
+    return true;
+#else
+    if (::mkdir(path.c_str(), 0700) != 0) {
+        ec = std::error_code(errno, std::generic_category());
+        return false;
+    }
+    ec.clear();
+    return true;
+#endif
+}
+
+bool AtomicRenameNoReplace(const fs::path& from, const fs::path& to, std::error_code& ec) {
+#ifdef _WIN32
+    if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH) != 0) { ec.clear(); return true; }
+    ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+    return false;
+#elif defined(__linux__) && defined(SYS_renameat2)
+    if (syscall(SYS_renameat2, AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) == 0) { ec.clear(); return true; }
+    ec = std::error_code(errno, std::generic_category());
+    return false;
+#else
+    ec = std::make_error_code(std::errc::operation_not_supported);
+    return false;
+#endif
+}
+
+bool IsAllowedEntryPath(const std::string& path, bool is_directory) {
+    if (path == "manifest.json" || path == "target.json") return !is_directory;
+    if (path == "box") return is_directory;
+    if (path.rfind("box/", 0) == 0) return true;
+    if (path == "memory") return is_directory;
+    if (path.rfind("memory/", 0) == 0) return true;
+    if (path == "threads.json" || path == "handles.json" || path == "modules.json") return !is_directory;
+    return false;
+}
+
+struct ManifestEntry {
+    std::string path;
+    std::string type;
+    std::uint64_t size{0};
+    std::string sha256;
+};
+
+struct ParsedManifest {
+    std::string format;
+    std::uint64_t format_version{0};
+    std::vector<ManifestEntry> entries;
+};
+
+class ManifestParser {
+public:
+    explicit ManifestParser(const std::string& text) : text_(text) {}
+
+    bool Parse(ParsedManifest& manifest) {
+        if (!Consume('{')) return false;
+        std::set<std::string> keys;
+        bool closed = false;
+        do {
+            std::string key;
+            if (!ParseString(key) || !keys.insert(key).second || !Consume(':')) return false;
+            if (key == "format") {
+                if (!ParseString(manifest.format)) return false;
+            } else if (key == "format_version") {
+                if (!ParseUnsigned(manifest.format_version)) return false;
+            } else if (key == "entries") {
+                if (!ParseEntries(manifest.entries)) return false;
+            } else if (key == "created_utc" || key == "box_name" || key == "app_name" ||
+                       key == "sandboxie_version" || key == "boot_id" || key == "os_build" || key == "bitness") {
+                std::string ignored;
+                if (!ParseString(ignored)) return false;
+            } else {
+                return false;
+            }
+            if (Consume('}')) { closed = true; break; }
+        } while (Consume(','));
+        if (!closed || keys.size() != 10) return false;
+        SkipWhitespace();
+        return position_ == text_.size();
+    }
+
+private:
+    void SkipWhitespace() {
+        while (position_ < text_.size() && (text_[position_] == ' ' || text_[position_] == '\t' ||
+               text_[position_] == '\r' || text_[position_] == '\n')) ++position_;
+    }
+
+    bool Consume(char expected) {
+        SkipWhitespace();
+        if (position_ >= text_.size() || text_[position_] != expected) return false;
+        ++position_;
+        return true;
+    }
+
+    bool ParseHexCodeUnit(std::uint16_t& value) {
+        if (position_ + 4 > text_.size()) return false;
+        value = 0;
+        for (unsigned i = 0; i < 4; ++i) {
+            const char c = text_[position_++];
+            unsigned digit = 0;
+            if (c >= '0' && c <= '9') digit = static_cast<unsigned>(c - '0');
+            else if (c >= 'a' && c <= 'f') digit = static_cast<unsigned>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') digit = static_cast<unsigned>(c - 'A' + 10);
+            else return false;
+            value = static_cast<std::uint16_t>((value << 4) | digit);
+        }
+        return true;
+    }
+
+    static void AppendUtf8(std::uint32_t codepoint, std::string& output) {
+        if (codepoint <= 0x7f) output.push_back(static_cast<char>(codepoint));
+        else if (codepoint <= 0x7ff) {
+            output.push_back(static_cast<char>(0xc0 | (codepoint >> 6)));
+            output.push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
+        } else if (codepoint <= 0xffff) {
+            output.push_back(static_cast<char>(0xe0 | (codepoint >> 12)));
+            output.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3f)));
+            output.push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
+        } else {
+            output.push_back(static_cast<char>(0xf0 | (codepoint >> 18)));
+            output.push_back(static_cast<char>(0x80 | ((codepoint >> 12) & 0x3f)));
+            output.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3f)));
+            output.push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
+        }
+    }
+
+    bool ParseString(std::string& value) {
+        SkipWhitespace();
+        if (position_ >= text_.size() || text_[position_++] != '"') return false;
+        value.clear();
+        while (position_ < text_.size()) {
+            const unsigned char c = static_cast<unsigned char>(text_[position_++]);
+            if (c == '"') return IsValidUtf8(value);
+            if (c < 0x20) return false;
+            if (c != '\\') { value.push_back(static_cast<char>(c)); continue; }
+            if (position_ >= text_.size()) return false;
+            const char escape = text_[position_++];
+            switch (escape) {
+            case '"': value.push_back('"'); break;
+            case '\\': value.push_back('\\'); break;
+            case '/': value.push_back('/'); break;
+            case 'b': value.push_back('\b'); break;
+            case 'f': value.push_back('\f'); break;
+            case 'n': value.push_back('\n'); break;
+            case 'r': value.push_back('\r'); break;
+            case 't': value.push_back('\t'); break;
+            case 'u': {
+                std::uint16_t first = 0;
+                if (!ParseHexCodeUnit(first)) return false;
+                std::uint32_t codepoint = first;
+                if (first >= 0xd800 && first <= 0xdbff) {
+                    if (position_ + 2 > text_.size() || text_[position_] != '\\' || text_[position_ + 1] != 'u') return false;
+                    position_ += 2;
+                    std::uint16_t second = 0;
+                    if (!ParseHexCodeUnit(second) || second < 0xdc00 || second > 0xdfff) return false;
+                    codepoint = 0x10000 + ((static_cast<std::uint32_t>(first) - 0xd800) << 10) + (static_cast<std::uint32_t>(second) - 0xdc00);
+                } else if (first >= 0xdc00 && first <= 0xdfff) return false;
+                AppendUtf8(codepoint, value);
+                break;
+            }
+            default: return false;
+            }
+        }
+        return false;
+    }
+
+    bool ParseUnsigned(std::uint64_t& value) {
+        SkipWhitespace();
+        if (position_ >= text_.size() || text_[position_] < '0' || text_[position_] > '9') return false;
+        value = 0;
+        if (text_[position_] == '0') { ++position_; return true; }
+        while (position_ < text_.size() && text_[position_] >= '0' && text_[position_] <= '9') {
+            const unsigned digit = static_cast<unsigned>(text_[position_++] - '0');
+            if (value > (std::numeric_limits<std::uint64_t>::max() - digit) / 10) return false;
+            value = value * 10 + digit;
+        }
+        return true;
+    }
+
+    bool ParseEntries(std::vector<ManifestEntry>& entries) {
+        if (!Consume('[')) return false;
+        if (Consume(']')) return true;
+        for (;;) {
+            ManifestEntry entry;
+            if (!ParseEntry(entry)) return false;
+            entries.push_back(std::move(entry));
+            if (Consume(']')) return true;
+            if (!Consume(',')) return false;
+        }
+    }
+
+    bool ParseEntry(ManifestEntry& entry) {
+        if (!Consume('{')) return false;
+        std::set<std::string> keys;
+        bool closed = false;
+        do {
+            std::string key;
+            if (!ParseString(key) || !keys.insert(key).second || !Consume(':')) return false;
+            if (key == "path") { if (!ParseString(entry.path)) return false; }
+            else if (key == "type") { if (!ParseString(entry.type)) return false; }
+            else if (key == "size") { if (!ParseUnsigned(entry.size)) return false; }
+            else if (key == "sha256") { if (!ParseString(entry.sha256)) return false; }
+            else return false;
+            if (Consume('}')) { closed = true; break; }
+        } while (Consume(','));
+        return closed && keys.size() == 4;
+    }
+
+    const std::string& text_;
+    std::size_t position_{0};
+};
+
+bool ParseManifest(const std::string& text, ParsedManifest& manifest) {
+    return IsValidUtf8(text) && ManifestParser(text).Parse(manifest);
+}
+
+class TargetJsonParser {
+public:
+    explicit TargetJsonParser(const std::string& text) : text_(text) {}
+
+    bool ParseObjectDocument() {
+        SkipWhitespace();
+        if (position_ >= text_.size() || text_[position_] != '{' || !ParseValue(0)) return false;
+        SkipWhitespace();
+        return position_ == text_.size();
+    }
+
+private:
+    void SkipWhitespace() {
+        while (position_ < text_.size() && (text_[position_] == ' ' || text_[position_] == '\t' ||
+               text_[position_] == '\r' || text_[position_] == '\n')) ++position_;
+    }
+
+    bool Consume(char expected) {
+        SkipWhitespace();
+        if (position_ >= text_.size() || text_[position_] != expected) return false;
+        ++position_;
+        return true;
+    }
+
+    static void AppendUtf8(std::uint32_t codepoint, std::string& output) {
+        if (codepoint <= 0x7f) output.push_back(static_cast<char>(codepoint));
+        else if (codepoint <= 0x7ff) {
+            output.push_back(static_cast<char>(0xc0 | (codepoint >> 6)));
+            output.push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
+        } else if (codepoint <= 0xffff) {
+            output.push_back(static_cast<char>(0xe0 | (codepoint >> 12)));
+            output.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3f)));
+            output.push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
+        } else {
+            output.push_back(static_cast<char>(0xf0 | (codepoint >> 18)));
+            output.push_back(static_cast<char>(0x80 | ((codepoint >> 12) & 0x3f)));
+            output.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3f)));
+            output.push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
+        }
+    }
+
+    bool ParseHexCodeUnit(std::uint16_t& value) {
+        if (position_ + 4 > text_.size()) return false;
+        value = 0;
+        for (unsigned i = 0; i < 4; ++i) {
+            const char c = text_[position_++];
+            unsigned digit = 0;
+            if (c >= '0' && c <= '9') digit = static_cast<unsigned>(c - '0');
+            else if (c >= 'a' && c <= 'f') digit = static_cast<unsigned>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') digit = static_cast<unsigned>(c - 'A' + 10);
+            else return false;
+            value = static_cast<std::uint16_t>((value << 4) | digit);
+        }
+        return true;
+    }
+
+    bool ParseString() {
+        SkipWhitespace();
+        if (position_ >= text_.size() || text_[position_++] != '"') return false;
+        std::string value;
+        while (position_ < text_.size()) {
+            const unsigned char c = static_cast<unsigned char>(text_[position_++]);
+            if (c == '"') return IsValidUtf8(value);
+            if (c < 0x20) return false;
+            if (c != '\\') { value.push_back(static_cast<char>(c)); continue; }
+            if (position_ >= text_.size()) return false;
+            const char escape = text_[position_++];
+            switch (escape) {
+            case '"': value.push_back('"'); break;
+            case '\\': value.push_back('\\'); break;
+            case '/': value.push_back('/'); break;
+            case 'b': value.push_back('\b'); break;
+            case 'f': value.push_back('\f'); break;
+            case 'n': value.push_back('\n'); break;
+            case 'r': value.push_back('\r'); break;
+            case 't': value.push_back('\t'); break;
+            case 'u': {
+                std::uint16_t first = 0;
+                if (!ParseHexCodeUnit(first)) return false;
+                std::uint32_t codepoint = first;
+                if (first >= 0xd800 && first <= 0xdbff) {
+                    if (position_ + 2 > text_.size() || text_[position_] != '\\' || text_[position_ + 1] != 'u') return false;
+                    position_ += 2;
+                    std::uint16_t second = 0;
+                    if (!ParseHexCodeUnit(second) || second < 0xdc00 || second > 0xdfff) return false;
+                    codepoint = 0x10000 + ((static_cast<std::uint32_t>(first) - 0xd800) << 10) + (static_cast<std::uint32_t>(second) - 0xdc00);
+                } else if (first >= 0xdc00 && first <= 0xdfff) return false;
+                AppendUtf8(codepoint, value);
+                break;
+            }
+            default: return false;
+            }
+        }
+        return false;
+    }
+
+    bool ParseLiteral(const char* literal) {
+        const std::size_t length = std::char_traits<char>::length(literal);
+        if (position_ + length > text_.size() || text_.compare(position_, length, literal) != 0) return false;
+        position_ += length;
+        return true;
+    }
+
+    bool ParseNumber() {
+        if (position_ < text_.size() && text_[position_] == '-') ++position_;
+        if (position_ >= text_.size()) return false;
+        if (text_[position_] == '0') ++position_;
+        else {
+            if (text_[position_] < '1' || text_[position_] > '9') return false;
+            while (position_ < text_.size() && text_[position_] >= '0' && text_[position_] <= '9') ++position_;
+        }
+        if (position_ < text_.size() && text_[position_] == '.') {
+            ++position_;
+            const std::size_t digits = position_;
+            while (position_ < text_.size() && text_[position_] >= '0' && text_[position_] <= '9') ++position_;
+            if (position_ == digits) return false;
+        }
+        if (position_ < text_.size() && (text_[position_] == 'e' || text_[position_] == 'E')) {
+            ++position_;
+            if (position_ < text_.size() && (text_[position_] == '+' || text_[position_] == '-')) ++position_;
+            const std::size_t digits = position_;
+            while (position_ < text_.size() && text_[position_] >= '0' && text_[position_] <= '9') ++position_;
+            if (position_ == digits) return false;
+        }
+        return true;
+    }
+
+    bool ParseObject(unsigned depth) {
+        if (!Consume('{')) return false;
+        if (Consume('}')) return true;
+        for (;;) {
+            if (!ParseString() || !Consume(':') || !ParseValue(depth + 1)) return false;
+            if (Consume('}')) return true;
+            if (!Consume(',')) return false;
+        }
+    }
+
+    bool ParseArray(unsigned depth) {
+        if (!Consume('[')) return false;
+        if (Consume(']')) return true;
+        for (;;) {
+            if (!ParseValue(depth + 1)) return false;
+            if (Consume(']')) return true;
+            if (!Consume(',')) return false;
+        }
+    }
+
+    bool ParseValue(unsigned depth) {
+        if (depth > 128) return false;
+        SkipWhitespace();
+        if (position_ >= text_.size()) return false;
+        switch (text_[position_]) {
+        case '{': return ParseObject(depth);
+        case '[': return ParseArray(depth);
+        case '"': return ParseString();
+        case 't': return ParseLiteral("true");
+        case 'f': return ParseLiteral("false");
+        case 'n': return ParseLiteral("null");
+        default: return text_[position_] == '-' || (text_[position_] >= '0' && text_[position_] <= '9') ? ParseNumber() : false;
+        }
+    }
+
+    const std::string& text_;
+    std::size_t position_{0};
+};
+
+bool IsValidTargetJson(const std::string& text) {
+    return IsValidUtf8(text) && TargetJsonParser(text).ParseObjectDocument();
+}
+
+Result<ArchiveInfo> ProcessArchive(const fs::path& archive_path,
+                                   const VerifyOptions& options,
+                                   const fs::path* staging_directory) {
+    ZstdReader reader(archive_path);
+    if (!reader.Ready()) return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::IoError, reader.Error()));
+
+    std::array<std::uint8_t, 12> header{};
+    auto read_header = reader.ReadExact(header.data(), header.size());
+    if (!read_header.ok) return Result<ArchiveInfo>::Failure(read_header.error);
+    if (!std::equal(kMagic.begin(), kMagic.end(), header.begin())) {
+        return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::InvalidArchive, "SBXSTATEマジックが一致しません"));
+    }
+    const std::uint32_t version = GetU32(header.data() + 8);
+    if (version != kFormatVersion) return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::UnsupportedVersion, "未対応のアーカイブ版数です"));
+
+    ArchiveInfo info;
+    std::set<PathKey, PathKeyLess> seen_paths;
+    std::set<PathKey, PathKeyLess> seen_files;
+    std::set<PathKey, PathKeyLess> paths_with_descendants;
+    std::string manifest;
+    std::string target_json;
+    bool saw_target = false;
+    bool saw_box = false;
+    bool saw_manifest = false;
+    std::uint32_t record_count = 0;
+    const std::uint64_t max_manifest_bytes = std::min(options.max_manifest_bytes, kDefaultMaxManifestBytes);
+
+    for (;;) {
+        std::uint8_t kind = 0;
+        auto kind_read = reader.ReadExact(&kind, 1);
+        if (!kind_read.ok) return Result<ArchiveInfo>::Failure(kind_read.error);
+        if (kind == 0) break;
+        if (kind != 1 && kind != 2) return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::InvalidArchive, "不正なエントリ種別です"));
+        const bool directory = kind == 2;
+        std::array<std::uint8_t, 12> fixed{};
+        auto fixed_read = reader.ReadExact(fixed.data(), fixed.size());
+        if (!fixed_read.ok) return Result<ArchiveInfo>::Failure(fixed_read.error);
+        const std::uint32_t path_length = GetU32(fixed.data());
+        const std::uint64_t size = GetU64(fixed.data() + 4);
+        if (path_length == 0 || path_length > options.max_path_bytes) {
+            return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::LimitExceeded, "アーカイブ内パス長が上限外です"));
+        }
+        Digest expected{};
+        auto digest_read = reader.ReadExact(expected.data(), expected.size());
+        if (!digest_read.ok) return Result<ArchiveInfo>::Failure(digest_read.error);
+        std::string path(path_length, '\0');
+        auto path_read = reader.ReadExact(reinterpret_cast<std::uint8_t*>(&path[0]), path.size());
+        if (!path_read.ok) return Result<ArchiveInfo>::Failure(path_read.error);
+        if (!IsSafeRelativePath(path, options.max_path_bytes)) {
+            return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::UnsafePath, "危険または不正なアーカイブパスを拒否しました: " + path));
+        }
+        if (!IsAllowedEntryPath(path, directory)) {
+            return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::InvalidArchive, "未対応のアーカイブエントリです: " + path));
+        }
+        PathKey path_key;
+        if (!MakeWindowsPathKey(path, path_key) || !seen_paths.insert(path_key).second) {
+            return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::InvalidArchive, "重複またはWindows上で衝突するエントリです: " + path));
+        }
+        if (!directory && paths_with_descendants.find(path_key) != paths_with_descendants.end()) {
+            return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::InvalidArchive, "ファイルが別エントリの親になっています: " + path));
+        }
+        std::size_t ancestor_end = path.find('/');
+        while (ancestor_end != std::string::npos) {
+            PathKey ancestor_key;
+            if (!MakeWindowsPathKey(path.substr(0, ancestor_end), ancestor_key)) {
+                return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::InvalidArchive, "親パスを正規化できません: " + path));
+            }
+            if (seen_files.find(ancestor_key) != seen_files.end()) {
+                return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::InvalidArchive, "ファイルが別エントリの親になっています: " + path));
+            }
+            paths_with_descendants.insert(std::move(ancestor_key));
+            ancestor_end = path.find('/', ancestor_end + 1);
+        }
+        if (!directory) seen_files.insert(path_key);
+        if (++record_count > options.max_entries) return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::LimitExceeded, "エントリ数上限を超えました"));
+        if (directory && size != 0) return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::InvalidArchive, "ディレクトリエントリにデータがあります: " + path));
+        if (size > options.max_total_bytes || info.total_uncompressed_bytes > options.max_total_bytes - size) {
+            return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::LimitExceeded, "展開データ量の上限を超えました"));
+        }
+        info.total_uncompressed_bytes += size;
+
+        if (record_count == 1) {
+            if (path != "manifest.json" || directory || size > max_manifest_bytes) {
+                return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::InvalidArchive, "最初のエントリは小さなmanifest.jsonでなければなりません"));
+            }
+            saw_manifest = true;
+            manifest.resize(static_cast<std::size_t>(size));
+        } else if (record_count == 2) {
+            if (path != "target.json" || directory) return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::InvalidArchive, "2番目のエントリはtarget.jsonでなければなりません"));
+            if (size > std::min(options.max_target_bytes, kDefaultMaxTargetBytes)) {
+                return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::LimitExceeded, "target.jsonのサイズ上限を超えました"));
+            }
+            target_json.resize(static_cast<std::size_t>(size));
+            saw_target = true;
+        }
+        if (path == "target.json") saw_target = true;
+        if (path == "box") saw_box = true;
+        if (path == "box/" || path.rfind("box/", 0) == 0) saw_box = true;
+
+        fs::path output_path;
+        ExclusiveOutputFile output;
+        bool output_open = false;
+        if (staging_directory != nullptr) {
+            output_path = *staging_directory;
+            std::size_t start = 0;
+            while (start < path.size()) {
+                const std::size_t slash = path.find('/', start);
+                const std::size_t stop = (slash == std::string::npos) ? path.size() : slash;
+                output_path /= fs::u8path(path.substr(start, stop - start));
+                if (slash == std::string::npos) break;
+                start = slash + 1;
+            }
+            if (directory) {
+                std::error_code ec;
+                fs::create_directories(output_path, ec);
+                if (ec) return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::IoError, "展開先ディレクトリを作成できません: " + ec.message(), ec.value()));
+            } else {
+                std::error_code ec;
+                fs::create_directories(output_path.parent_path(), ec);
+                if (ec) return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::IoError, "展開先親ディレクトリを作成できません: " + ec.message(), ec.value()));
+                if (!output.Open(output_path, ec)) return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::IoError, "展開先ファイルを排他的に作成できません: " + path, ec.value()));
+                output_open = true;
+            }
+        }
+
+        Sha256 hash;
+        std::int64_t native = 0;
+        if (!hash.Init(native)) return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::IoError, "SHA-256初期化に失敗しました", native));
+        std::uint64_t remaining = size;
+        std::array<std::uint8_t, kIoChunk> buffer{};
+        std::size_t manifest_offset = 0;
+        while (remaining > 0) {
+            const std::size_t amount = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, buffer.size()));
+            auto data_read = reader.ReadExact(buffer.data(), amount);
+            if (!data_read.ok) return Result<ArchiveInfo>::Failure(data_read.error);
+            if (!hash.Update(buffer.data(), amount, native)) return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::IoError, "SHA-256更新に失敗しました", native));
+            if (record_count == 1) {
+                std::copy_n(reinterpret_cast<const char*>(buffer.data()), amount, manifest.begin() + static_cast<std::ptrdiff_t>(manifest_offset));
+                manifest_offset += amount;
+            } else if (record_count == 2) {
+                const std::size_t target_offset = static_cast<std::size_t>(size - remaining);
+                std::copy_n(reinterpret_cast<const char*>(buffer.data()), amount, target_json.begin() + static_cast<std::ptrdiff_t>(target_offset));
+            }
+            if (output_open) {
+                output.Stream().write(reinterpret_cast<const char*>(buffer.data()), static_cast<std::streamsize>(amount));
+                if (!output.Stream()) return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::IoError, "展開ファイルへの書き込みに失敗しました: " + path));
+            }
+            remaining -= amount;
+        }
+        Digest actual{};
+        if (!hash.Finish(actual, native)) return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::IoError, "SHA-256確定に失敗しました", native));
+        if (actual != expected) return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::IntegrityError, "SHA-256が一致しません: " + path));
+        if (output_open && !output.Close()) {
+            return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::IoError, "展開ファイルをflushまたはcloseできません: " + path));
+        }
+
+        ArchiveEntryInfo entry;
+        entry.path = path;
+        entry.size = size;
+        entry.is_directory = directory;
+        entry.sha256 = Hex(actual);
+        info.entries.push_back(entry);
+    }
+
+    if (!saw_manifest || !saw_target || !saw_box) return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::InvalidArchive, "必須エントリ(manifest.json/target.json/box)がありません"));
+    auto end_check = reader.EnsureCleanEnd();
+    if (!end_check.ok) return Result<ArchiveInfo>::Failure(end_check.error);
+    ParsedManifest parsed_manifest;
+    if (!ParseManifest(manifest, parsed_manifest)) {
+        return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::InvalidArchive, "manifest.jsonが規定のJSON構造ではありません"));
+    }
+    if (parsed_manifest.format_version != kFormatVersion) return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::UnsupportedVersion, "manifestの版数が未対応です"));
+    if (!IsValidTargetJson(target_json)) return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::InvalidArchive, "target.jsonが有効なJSONオブジェクトではありません"));
+    const bool is_state = parsed_manifest.format == "sbxstate";
+    const bool is_baseline = parsed_manifest.format == "sbxbase";
+    if (is_state == is_baseline) return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::InvalidArchive, "manifestのformatが不正です"));
+    info.kind = is_state ? ArchiveKind::State : ArchiveKind::Baseline;
+    if (parsed_manifest.entries.size() + 1 != info.entries.size()) {
+        return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::IntegrityError, "manifestのエントリ一覧件数が一致しません"));
+    }
+    for (std::size_t i = 0; i < parsed_manifest.entries.size(); ++i) {
+        const auto& expected = parsed_manifest.entries[i];
+        const auto& actual = info.entries[i + 1];
+        const std::string actual_type = actual.is_directory ? "directory" : "file";
+        if (expected.path != actual.path || expected.type != actual_type || expected.size != actual.size || expected.sha256 != actual.sha256) {
+            return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::IntegrityError, "manifestのエントリ記述が実データと一致しません"));
+        }
+    }
+    return Result<ArchiveInfo>::Success(std::move(info));
+}
+
+Result<std::vector<Entry>> CollectEntries(const fs::path& source, const PackOptions& options) {
+    std::error_code ec;
+    if (!fs::exists(source, ec) || ec || !fs::is_directory(source, ec) || ec) {
+        return Result<std::vector<Entry>>::Failure(MakeError(ErrorCode::InvalidArgument, "入力元は存在するディレクトリである必要があります"));
+    }
+    if (HasReparsePoint(source)) return Result<std::vector<Entry>>::Failure(MakeError(ErrorCode::UnsafePath, "入力元ディレクトリがreparse pointまたはsymlinkです"));
+    const fs::path root = fs::canonical(source, ec);
+    if (ec) return Result<std::vector<Entry>>::Failure(MakeError(ErrorCode::IoError, "入力元を正規化できません: " + ec.message(), ec.value()));
+
+    std::vector<Entry> entries;
+    Entry root_entry;
+    root_entry.path = "box";
+    root_entry.directory = true;
+    root_entry.digest = EmptyDigest();
+    entries.push_back(root_entry);
+    std::set<PathKey, PathKeyLess> seen_paths;
+    PathKey root_key;
+    if (!MakeWindowsPathKey(root_entry.path, root_key)) return Result<std::vector<Entry>>::Failure(MakeError(ErrorCode::UnsafePath, "ルートパスを正規化できません"));
+    seen_paths.insert(std::move(root_key));
+    std::uint64_t total = 0;
+
+    fs::recursive_directory_iterator iterator(root, fs::directory_options::none, ec);
+    fs::recursive_directory_iterator end;
+    if (ec) return Result<std::vector<Entry>>::Failure(MakeError(ErrorCode::IoError, "入力元を列挙できません: " + ec.message(), ec.value()));
+    while (iterator != end) {
+        if (ec) return Result<std::vector<Entry>>::Failure(MakeError(ErrorCode::IoError, "入力元の走査に失敗しました: " + ec.message(), ec.value()));
+        const fs::path current = iterator->path();
+        if (HasReparsePoint(current)) {
+            if (iterator->is_directory(ec)) iterator.disable_recursion_pending();
+            return Result<std::vector<Entry>>::Failure(MakeError(ErrorCode::UnsafePath, "symlink/reparse pointを含む入力は安全のため拒否しました: " + current.u8string()));
+        }
+        const auto relative = current.lexically_relative(root);
+        if (relative.empty()) return Result<std::vector<Entry>>::Failure(MakeError(ErrorCode::IoError, "相対パスを生成できません: " + current.u8string()));
+        Entry entry;
+        entry.path = "box/" + ToUtf8(relative);
+        entry.source = current;
+        if (!IsSafeRelativePath(entry.path, 32768)) return Result<std::vector<Entry>>::Failure(MakeError(ErrorCode::UnsafePath, "入力元のパスがアーカイブに不適切です: " + entry.path));
+        PathKey path_key;
+        if (!MakeWindowsPathKey(entry.path, path_key) || !seen_paths.insert(std::move(path_key)).second) {
+            return Result<std::vector<Entry>>::Failure(MakeError(ErrorCode::UnsafePath, "入力元に重複またはWindows上で衝突するパスがあります: " + entry.path));
+        }
+        const auto status = iterator->symlink_status(ec);
+        if (ec) return Result<std::vector<Entry>>::Failure(MakeError(ErrorCode::IoError, "ファイル種別を確認できません: " + ec.message(), ec.value()));
+        if (fs::is_directory(status)) {
+            entry.directory = true;
+            entry.digest = EmptyDigest();
+        } else if (fs::is_regular_file(status)) {
+            entry.directory = false;
+            entry.size = fs::file_size(current, ec);
+            if (ec) return Result<std::vector<Entry>>::Failure(MakeError(ErrorCode::IoError, "ファイルサイズを取得できません: " + ec.message(), ec.value()));
+            if (entry.size > options.max_total_bytes || total > options.max_total_bytes - entry.size) {
+                return Result<std::vector<Entry>>::Failure(MakeError(ErrorCode::LimitExceeded, "入力元の合計サイズ上限を超えました"));
+            }
+            total += entry.size;
+            auto digest = HashFile(current, options.max_total_bytes);
+            if (!digest.ok) return Result<std::vector<Entry>>::Failure(digest.error);
+            entry.digest = digest.value;
+        } else {
+            return Result<std::vector<Entry>>::Failure(MakeError(ErrorCode::UnsafePath, "通常ファイル/ディレクトリ以外の入力を拒否しました: " + current.u8string()));
+        }
+        entries.push_back(std::move(entry));
+        if (entries.size() + 2 > options.max_entries) return Result<std::vector<Entry>>::Failure(MakeError(ErrorCode::LimitExceeded, "入力エントリ数の上限を超えました"));
+        iterator.increment(ec);
+        if (ec) return Result<std::vector<Entry>>::Failure(MakeError(ErrorCode::IoError, "入力元の走査に失敗しました: " + ec.message(), ec.value()));
+    }
+    std::sort(entries.begin() + 1, entries.end(), [](const Entry& a, const Entry& b) { return a.path < b.path; });
+    return Result<std::vector<Entry>>::Success(std::move(entries));
+}
+
+Result<void> WriteInlineEntry(ZstdWriter& writer, const Entry& entry) {
+    if (!WriteRecordHeader(writer, 1, entry)) return Result<void>::Failure(MakeError(ErrorCode::CompressionError, "エントリヘッダーを書けません"));
+    if (!entry.inline_data.empty() && !writer.Write(entry.inline_data.data(), entry.inline_data.size())) {
+        return Result<void>::Failure(MakeError(ErrorCode::CompressionError, "エントリデータを書けません"));
+    }
+    return Result<void>::Success();
+}
+
+Result<void> WriteSourceEntry(ZstdWriter& writer, const Entry& entry, std::uint64_t max_bytes) {
+    if (!WriteRecordHeader(writer, entry.directory ? 2 : 1, entry)) {
+        return Result<void>::Failure(MakeError(ErrorCode::CompressionError, "エントリヘッダーを書けません"));
+    }
+    if (entry.directory) return Result<void>::Success();
+    std::ifstream input(entry.source, std::ios::binary);
+    if (!input) return Result<void>::Failure(MakeError(ErrorCode::IoError, "入力ファイルを開けません: " + entry.source.u8string()));
+    Sha256 hash;
+    std::int64_t native = 0;
+    if (!hash.Init(native)) return Result<void>::Failure(MakeError(ErrorCode::IoError, "SHA-256初期化に失敗しました", native));
+    std::array<std::uint8_t, kIoChunk> buffer{};
+    std::uint64_t total = 0;
+    while (input) {
+        input.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
+        const auto got = input.gcount();
+        if (got < 0) return Result<void>::Failure(MakeError(ErrorCode::IoError, "入力ファイルを読めません: " + entry.source.u8string()));
+        const auto amount = static_cast<std::size_t>(got);
+        if (amount == 0) break;
+        if (total > max_bytes || static_cast<std::uint64_t>(amount) > max_bytes - total) return Result<void>::Failure(MakeError(ErrorCode::LimitExceeded, "入力ファイルサイズ上限を超えました"));
+        if (total > entry.size || static_cast<std::uint64_t>(amount) > entry.size - total) return Result<void>::Failure(MakeError(ErrorCode::IntegrityError, "入力ファイルが事前検査後に拡大しました: " + entry.source.u8string()));
+        total += amount;
+        if (!hash.Update(buffer.data(), amount, native)) return Result<void>::Failure(MakeError(ErrorCode::IoError, "SHA-256更新に失敗しました", native));
+        if (!writer.Write(buffer.data(), amount)) return Result<void>::Failure(MakeError(ErrorCode::CompressionError, "圧縮ストリームへの書き込みに失敗しました: " + entry.path));
+    }
+    if (!input.eof()) return Result<void>::Failure(MakeError(ErrorCode::IoError, "入力ファイルを読めません: " + entry.source.u8string()));
+    Digest actual{};
+    if (!hash.Finish(actual, native)) return Result<void>::Failure(MakeError(ErrorCode::IoError, "SHA-256確定に失敗しました", native));
+    if (total != entry.size || actual != entry.digest) return Result<void>::Failure(MakeError(ErrorCode::IntegrityError, "アーカイブ中に入力ファイルが変更されました: " + entry.source.u8string()));
+    return Result<void>::Success();
+}
+
+} // namespace
+
+Result<void> PackDirectory(const std::string& source_directory,
+                           const std::string& archive_file,
+                           const PackOptions& options) {
+    if (archive_file.empty() || source_directory.empty()) return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "入力元と出力先を指定してください"));
+    if (options.compression_level < ZSTD_minCLevel() || options.compression_level > ZSTD_maxCLevel()) {
+        return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "Zstandard圧縮レベルが範囲外です"));
+    }
+    if (options.max_entries < 3 || options.max_total_bytes == 0 || options.max_manifest_bytes == 0) return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "上限値が不正です"));
+    if (options.target_json.size() > kDefaultMaxTargetBytes || !IsValidTargetJson(options.target_json)) {
+        return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "target.jsonがサイズ上限を超えているか有効なUTF-8 JSONオブジェクトではありません"));
+    }
+    const fs::path source = fs::u8path(source_directory);
+    const fs::path destination = fs::u8path(archive_file);
+    std::error_code ec;
+    if (fs::exists(destination, ec) || ec) return Result<void>::Failure(MakeError(ErrorCode::DestinationExists, "出力先は既に存在するか確認できません: " + destination.u8string(), ec.value()));
+    const fs::path parent = destination.parent_path().empty() ? fs::current_path() : destination.parent_path();
+    if (!fs::exists(parent, ec) || ec || !fs::is_directory(parent, ec)) {
+        return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "出力先の親ディレクトリがありません: " + parent.u8string(), ec.value()));
+    }
+
+    auto collected = CollectEntries(source, options);
+    if (!collected.ok) return Result<void>::Failure(collected.error);
+    auto entries = std::move(collected.value);
+    Entry target;
+    target.path = "target.json";
+    target.inline_data = options.target_json;
+    target.size = target.inline_data.size();
+    auto target_digest = HashBytes(reinterpret_cast<const std::uint8_t*>(target.inline_data.data()), target.inline_data.size());
+    if (!target_digest.ok) return Result<void>::Failure(target_digest.error);
+    target.digest = target_digest.value;
+    const std::string manifest_data = FormatManifest(options, entries);
+    const std::uint64_t allowed_manifest_bytes = std::min(options.max_manifest_bytes, kDefaultMaxManifestBytes);
+    if (manifest_data.size() > allowed_manifest_bytes) {
+        return Result<void>::Failure(MakeError(ErrorCode::LimitExceeded, "生成マニフェストがサイズ上限を超えました"));
+    }
+    Entry manifest;
+    manifest.path = "manifest.json";
+    manifest.inline_data = manifest_data;
+    manifest.size = manifest.inline_data.size();
+    std::uint64_t uncompressed_total = 0;
+    auto include_in_total = [&uncompressed_total, &options](std::uint64_t amount) {
+        if (amount > options.max_total_bytes || uncompressed_total > options.max_total_bytes - amount) return false;
+        uncompressed_total += amount;
+        return true;
+    };
+    for (const auto& entry : entries) {
+        if (!entry.directory && !include_in_total(entry.size)) {
+            return Result<void>::Failure(MakeError(ErrorCode::LimitExceeded, "入力とメタデータの合計サイズ上限を超えました"));
+        }
+    }
+    if (!include_in_total(target.size) || !include_in_total(manifest.size)) {
+        return Result<void>::Failure(MakeError(ErrorCode::LimitExceeded, "入力とメタデータの合計サイズ上限を超えました"));
+    }
+    auto manifest_digest = HashBytes(reinterpret_cast<const std::uint8_t*>(manifest.inline_data.data()), manifest.inline_data.size());
+    if (!manifest_digest.ok) return Result<void>::Failure(manifest_digest.error);
+    manifest.digest = manifest_digest.value;
+
+    fs::path temporary;
+    ExclusiveOutputFile output;
+    bool temp_created = false;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        temporary = destination;
+        temporary += RandomSuffix();
+        if (output.Open(temporary, ec)) { temp_created = true; break; }
+        if (ec != std::errc::file_exists) {
+            return Result<void>::Failure(MakeError(ErrorCode::IoError, "一時アーカイブを排他的に作成できません: " + temporary.u8string(), ec.value()));
+        }
+        ec.clear();
+    }
+    if (!temp_created) return Result<void>::Failure(MakeError(ErrorCode::IoError, "一時アーカイブ名を確保できません"));
+
+    Result<void> result = Result<void>::Success();
+    {
+        std::ostream& output_stream = output.Stream();
+        ZstdWriter writer(output_stream, options.compression_level);
+        if (!writer.Ready()) result = Result<void>::Failure(MakeError(ErrorCode::CompressionError, writer.Error()));
+        if (result.ok && !writer.Write(kMagic.data(), kMagic.size())) result = Result<void>::Failure(MakeError(ErrorCode::CompressionError, writer.Error()));
+        std::array<std::uint8_t, 4> version{};
+        PutU32(version.data(), kFormatVersion);
+        if (result.ok && !writer.Write(version.data(), version.size())) result = Result<void>::Failure(MakeError(ErrorCode::CompressionError, writer.Error()));
+        if (result.ok) {
+            auto r = WriteInlineEntry(writer, manifest);
+            if (!r.ok) result = r;
+        }
+        if (result.ok) {
+            auto r = WriteInlineEntry(writer, target);
+            if (!r.ok) result = r;
+        }
+        for (const auto& entry : entries) {
+            if (!result.ok) break;
+            auto entry_result = WriteSourceEntry(writer, entry, options.max_total_bytes);
+            if (!entry_result.ok) result = entry_result;
+        }
+        if (result.ok) {
+            const std::uint8_t terminator = 0;
+            if (!writer.Write(&terminator, 1) || !writer.Finish()) result = Result<void>::Failure(MakeError(ErrorCode::CompressionError, writer.Error()));
+        }
+        output_stream.flush();
+        if (!output_stream && result.ok) result = Result<void>::Failure(MakeError(ErrorCode::IoError, "一時アーカイブのflushに失敗しました"));
+        if (!output.Close() && result.ok) result = Result<void>::Failure(MakeError(ErrorCode::IoError, "一時アーカイブをflushまたはcloseできません"));
+    }
+    if (!result.ok) {
+        fs::remove(temporary, ec);
+        return result;
+    }
+    if (!AtomicRenameNoReplace(temporary, destination, ec)) {
+        fs::remove(temporary, ec);
+        return Result<void>::Failure(MakeError(ErrorCode::IoError, "完成したアーカイブを原子的に確定できません: " + ec.message(), ec.value()));
+    }
+    return Result<void>::Success();
+}
+
+Result<ArchiveInfo> VerifyArchive(const std::string& archive_file, const VerifyOptions& options) {
+    if (archive_file.empty()) return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::InvalidArgument, "アーカイブを指定してください"));
+    return ProcessArchive(fs::u8path(archive_file), options, nullptr);
+}
+
+Result<void> ExtractArchive(const std::string& archive_file,
+                            const std::string& destination_directory,
+                            const VerifyOptions& options) {
+    if (archive_file.empty() || destination_directory.empty()) return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "アーカイブと展開先を指定してください"));
+    const fs::path destination = fs::u8path(destination_directory);
+    std::error_code ec;
+    if (fs::exists(destination, ec) || ec) return Result<void>::Failure(MakeError(ErrorCode::DestinationExists, "展開先は既に存在するか確認できません: " + destination.u8string(), ec.value()));
+    const fs::path parent = destination.parent_path().empty() ? fs::current_path() : destination.parent_path();
+    if (!fs::exists(parent, ec) || ec || !fs::is_directory(parent, ec)) {
+        return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "展開先の親ディレクトリがありません: " + parent.u8string(), ec.value()));
+    }
+    fs::path staging;
+    bool created = false;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        staging = destination;
+        staging += RandomSuffix();
+        if (CreatePrivateDirectory(staging, ec)) { created = true; break; }
+        if (ec != std::errc::file_exists) {
+            return Result<void>::Failure(MakeError(ErrorCode::IoError, "所有者専用の一時展開ディレクトリを作成できません: " + ec.message(), ec.value()));
+        }
+        ec.clear();
+    }
+    if (!created) return Result<void>::Failure(MakeError(ErrorCode::IoError, "一時展開ディレクトリを作成できません"));
+    auto result = ProcessArchive(fs::u8path(archive_file), options, &staging);
+    if (!result.ok) {
+        fs::remove_all(staging, ec);
+        return Result<void>::Failure(result.error);
+    }
+    if (!AtomicRenameNoReplace(staging, destination, ec)) {
+        fs::remove_all(staging, ec);
+        return Result<void>::Failure(MakeError(ErrorCode::IoError, "検証済み展開先を原子的に確定できません: " + ec.message(), ec.value()));
+    }
+    return Result<void>::Success();
+}
+
+const char* ErrorCodeName(ErrorCode code) noexcept {
+    switch (code) {
+    case ErrorCode::InvalidArgument: return "InvalidArgument";
+    case ErrorCode::IoError: return "IoError";
+    case ErrorCode::CompressionError: return "CompressionError";
+    case ErrorCode::DecompressionError: return "DecompressionError";
+    case ErrorCode::UnsupportedVersion: return "UnsupportedVersion";
+    case ErrorCode::IntegrityError: return "IntegrityError";
+    case ErrorCode::UnsafePath: return "UnsafePath";
+    case ErrorCode::DestinationExists: return "DestinationExists";
+    case ErrorCode::LimitExceeded: return "LimitExceeded";
+    case ErrorCode::InvalidArchive: return "InvalidArchive";
+    }
+    return "Unknown";
+}
+
+} // namespace sbxstate

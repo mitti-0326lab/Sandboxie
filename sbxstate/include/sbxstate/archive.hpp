@@ -1,0 +1,130 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace sbxstate {
+
+enum class ErrorCode {
+    InvalidArgument,
+    IoError,
+    CompressionError,
+    DecompressionError,
+    UnsupportedVersion,
+    IntegrityError,
+    UnsafePath,
+    DestinationExists,
+    LimitExceeded,
+    InvalidArchive
+};
+
+struct ErrorInfo {
+    ErrorCode code{ErrorCode::InvalidArchive};
+    std::int64_t native_code{0};
+    std::string message;
+};
+
+template <typename T>
+struct Result {
+    bool ok{false};
+    T value{};
+    ErrorInfo error{};
+
+    static Result Success(T v) {
+        Result r;
+        r.ok = true;
+        r.value = std::move(v);
+        return r;
+    }
+    static Result Failure(ErrorInfo e) {
+        Result r;
+        r.ok = false;
+        r.error = std::move(e);
+        return r;
+    }
+};
+
+template <>
+struct Result<void> {
+    bool ok{false};
+    ErrorInfo error{};
+
+    static Result Success() {
+        Result r;
+        r.ok = true;
+        return r;
+    }
+    static Result Failure(ErrorInfo e) {
+        Result r;
+        r.ok = false;
+        r.error = std::move(e);
+        return r;
+    }
+};
+
+enum class ArchiveKind {
+    State,
+    Baseline
+};
+
+inline constexpr std::uint64_t kDefaultMaxManifestBytes = 4ULL * 1024 * 1024;
+inline constexpr std::uint64_t kDefaultMaxTargetBytes = 4ULL * 1024 * 1024;
+
+struct PackOptions {
+    ArchiveKind kind{ArchiveKind::State};
+    std::string box_name;
+    std::string app_name;
+    std::string sandboxie_version;
+    std::string boot_id;
+    std::string os_build;
+    std::string bitness;
+    std::string target_json{"{\"executable\":\"\",\"arguments\":[],\"working_directory\":\"\",\"environment\":{}}"};
+    int compression_level{3};
+    std::uint64_t max_total_bytes{1ULL << 40};
+    std::uint32_t max_entries{1000000};
+    std::uint64_t max_manifest_bytes{kDefaultMaxManifestBytes};
+};
+
+struct VerifyOptions {
+    std::uint64_t max_total_bytes{1ULL << 40};
+    std::uint32_t max_entries{1000000};
+    std::uint32_t max_path_bytes{32768};
+    std::uint64_t max_manifest_bytes{kDefaultMaxManifestBytes};
+    std::uint64_t max_target_bytes{kDefaultMaxTargetBytes};
+};
+
+struct ArchiveEntryInfo {
+    std::string path;
+    std::uint64_t size{0};
+    bool is_directory{false};
+    std::string sha256;
+};
+
+struct ArchiveInfo {
+    ArchiveKind kind{ArchiveKind::State};
+    std::vector<ArchiveEntryInfo> entries;
+    std::uint64_t total_uncompressed_bytes{0};
+};
+
+// Packs a quiesced box directory into one Zstandard-framed .sbxstate/.sbxbase file.
+// Existing output files are never overwritten. The caller is responsible for ensuring
+// that box processes are stopped and registry hives are unloaded before taking the copy.
+Result<void> PackDirectory(const std::string& source_directory,
+                           const std::string& archive_file,
+                           const PackOptions& options = {});
+
+// Validates the container framing, format version, paths and SHA-256 for every entry.
+Result<ArchiveInfo> VerifyArchive(const std::string& archive_file,
+                                  const VerifyOptions& options = {});
+
+// Extracts to a sibling staging directory and atomically renames it to destination.
+// destination must not exist; this API never deletes or replaces existing box contents.
+Result<void> ExtractArchive(const std::string& archive_file,
+                            const std::string& destination_directory,
+                            const VerifyOptions& options = {});
+
+const char* ErrorCodeName(ErrorCode code) noexcept;
+
+} // namespace sbxstate
