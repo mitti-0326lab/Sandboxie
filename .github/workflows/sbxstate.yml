@@ -113,6 +113,9 @@ jobs:
           $boxAcl = Get-Acl -LiteralPath $boxDir
           $originalDacl = $boxAcl.GetSecurityDescriptorSddlForm($aclSections)
           if (-not $boxAcl.AreAccessRulesProtected) { throw "DACL fixture is not protected: $originalDacl" }
+          if (-not $originalDacl.StartsWith("D:PAI", [System.StringComparison]::Ordinal)) {
+            throw "DACL fixture does not include the expected protected auto-inherited control bits: $originalDacl"
+          }
           $rootOnlyRules = @($boxAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq $rootOnlySid.Value })
           if ($rootOnlyRules.Count -ne 1 -or $rootOnlyRules[0].IsInherited -or $rootOnlyRules[0].InheritanceFlags -ne [System.Security.AccessControl.InheritanceFlags]::None) {
             throw "DACL fixture does not contain exactly one explicit, non-inheriting root ACE: $originalDacl"

@@ -38,6 +38,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <aclapi.h>
 #include <bcrypt.h>
 #include <fcntl.h>
 #include <io.h>
@@ -762,7 +763,8 @@ bool CreatePrivateDirectory(const fs::path& path, std::error_code& ec) {
 bool ApplyRestoreRootSecurity(const fs::path& path, const fs::path& security_template, std::error_code& ec) {
 #ifdef _WIN32
     // Keep the extracted tree private until it has been atomically published.
-    // Then apply the old root DACL and its inheritance-protection state.
+    // Then apply the old root DACL with the inheritance-aware API so inheritable
+    // ACEs are propagated to the restored children as well.
     DWORD descriptor_size = 0;
     if (!GetFileSecurityW(security_template.c_str(), DACL_SECURITY_INFORMATION, nullptr, 0, &descriptor_size) &&
         GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
@@ -799,13 +801,47 @@ bool ApplyRestoreRootSecurity(const fs::path& path, const fs::path& security_tem
     security_information |= (control & SE_DACL_PROTECTED) != 0
         ? PROTECTED_DACL_SECURITY_INFORMATION
         : UNPROTECTED_DACL_SECURITY_INFORMATION;
-    if (!SetFileSecurityW(path.c_str(), security_information,
-                          reinterpret_cast<PSECURITY_DESCRIPTOR>(descriptor.data()))) {
+    std::wstring object_name = path.native();
+    const DWORD set_error = SetNamedSecurityInfoW(
+        object_name.data(), SE_FILE_OBJECT, security_information,
+        nullptr, nullptr, dacl, nullptr);
+    if (set_error != ERROR_SUCCESS) {
+        ec = std::error_code(static_cast<int>(set_error), std::system_category());
+        return false;
+    }
+    DWORD applied_size = 0;
+    if (!GetFileSecurityW(path.c_str(), DACL_SECURITY_INFORMATION, nullptr, 0, &applied_size) &&
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
         ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+        return false;
+    }
+    if (applied_size == 0) {
+        ec = std::make_error_code(std::errc::permission_denied);
+        return false;
+    }
+    std::vector<std::uint8_t> applied_descriptor(applied_size);
+    if (!GetFileSecurityW(path.c_str(), DACL_SECURITY_INFORMATION,
+                          reinterpret_cast<PSECURITY_DESCRIPTOR>(applied_descriptor.data()),
+                          applied_size, &applied_size)) {
+        ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+        return false;
+    }
+    SECURITY_DESCRIPTOR_CONTROL applied_control = 0;
+    DWORD applied_revision = 0;
+    if (!GetSecurityDescriptorControl(reinterpret_cast<PSECURITY_DESCRIPTOR>(applied_descriptor.data()),
+                                      &applied_control, &applied_revision)) {
+        ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+        return false;
+    }
+    constexpr SECURITY_DESCRIPTOR_CONTROL kDaclInheritanceControl =
+        SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED;
+    if ((applied_control & kDaclInheritanceControl) != (control & kDaclInheritanceControl)) {
+        ec = std::error_code(static_cast<int>(ERROR_INVALID_DATA), std::system_category());
         return false;
     }
     ec.clear();
     (void)revision;
+    (void)applied_revision;
     return true;
 #else
     struct stat template_status{};
