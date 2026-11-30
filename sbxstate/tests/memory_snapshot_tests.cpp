@@ -31,6 +31,15 @@ std::string ReadText(const fs::path& path) {
     return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
 }
 
+bool HasJsonNumberAfter(const std::string& json, const std::string& key, std::size_t start) {
+    std::size_t position = json.find(key, start);
+    if (position == std::string::npos) return false;
+    position += key.size();
+    while (position < json.size() && (json[position] == ' ' || json[position] == '\t' ||
+                                      json[position] == '\r' || json[position] == '\n')) ++position;
+    return position < json.size() && json[position] >= '0' && json[position] <= '9';
+}
+
 bool WriteText(const fs::path& path, const std::string& value) {
     std::ofstream output(path, std::ios::binary);
     output.write(value.data(), static_cast<std::streamsize>(value.size()));
@@ -119,6 +128,8 @@ int wmain(int argc, wchar_t** argv) {
                 const std::string metadata = ReadText(snapshot_path / L"regions.json");
                 Check(metadata.find("\"format\":\"sbxstate-memory-capture\"") != std::string::npos,
                       "metadata identifies memory capture format");
+                Check(metadata.find("\"format_version\":2") != std::string::npos,
+                      "metadata uses the image-layout capture schema version");
                 Check(metadata.find("\"restore_ready\":false") != std::string::npos,
                       "metadata forbids restore use");
                 Check(metadata.find("\"thread_contexts_saved\":false") != std::string::npos,
@@ -128,6 +139,14 @@ int wmain(int argc, wchar_t** argv) {
                 Check(metadata.find("\"type\":\"MEM_IMAGE\"") != std::string::npos &&
                           metadata.find("\"capture_policy\":\"record_image_layout_only\"") != std::string::npos,
                       "metadata records image regions without claiming their bytes were captured");
+                const auto image_path = metadata.find("\"image_path\":\"");
+                Check(image_path != std::string::npos &&
+                          metadata.find("SbxStateTestT1.exe", image_path) != std::string::npos,
+                      "image metadata includes the test target's module path");
+                Check(image_path != std::string::npos &&
+                          HasJsonNumberAfter(metadata, "\"image_timestamp\":", image_path) &&
+                          HasJsonNumberAfter(metadata, "\"size_of_image\":", image_path),
+                      "image metadata includes a numeric PE timestamp and SizeOfImage");
                 Check(metadata.find("\"state\":\"MEM_RESERVE\"") != std::string::npos &&
                           metadata.find("\"capture_policy\":\"record_private_reservation_only\"") != std::string::npos,
                       "metadata records the reserved private test region without bytes");

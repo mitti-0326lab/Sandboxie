@@ -64,6 +64,13 @@ struct ThreadLayout {
     ULONG_PTR stack_limit{0};
 };
 
+struct ImageLayout {
+    ULONG_PTR base{0};
+    std::string path;
+    std::uint32_t timestamp{0};
+    std::uint32_t size_of_image{0};
+};
+
 struct ByteRange {
     std::uint64_t offset{0};
     std::uint64_t size{0};
@@ -82,6 +89,10 @@ struct RegionRecord {
     std::uint64_t skipped_bytes{0};
     std::uint64_t excluded_bytes{0};
     std::string file;
+    bool has_image_metadata{false};
+    std::string image_path;
+    std::uint32_t image_timestamp{0};
+    std::uint32_t size_of_image{0};
     std::vector<ByteRange> unreadable_ranges;
 };
 
@@ -131,6 +142,52 @@ std::string HexAddress(ULONG_PTR value) {
     std::ostringstream out;
     out << "0x" << std::hex << std::uppercase << static_cast<std::uint64_t>(value);
     return out.str();
+}
+
+std::string JsonEscape(const std::string& value) {
+    std::ostringstream out;
+    for (const unsigned char character : value) {
+        switch (character) {
+        case '"': out << "\\\""; break;
+        case '\\': out << "\\\\"; break;
+        case '\b': out << "\\b"; break;
+        case '\f': out << "\\f"; break;
+        case '\n': out << "\\n"; break;
+        case '\r': out << "\\r"; break;
+        case '\t': out << "\\t"; break;
+        default:
+            if (character < 0x20U) {
+                out << "\\u00" << std::hex << std::uppercase << std::setw(2)
+                    << std::setfill('0') << static_cast<unsigned>(character) << std::dec;
+            } else {
+                out << static_cast<char>(character);
+            }
+            break;
+        }
+    }
+    return out.str();
+}
+
+bool Utf8FromWide(const std::wstring& value, std::string& converted, ErrorInfo& error) {
+    if (value.empty()) {
+        error = MakeError(ErrorCode::InvalidArchive, "イメージのパスが空です");
+        return false;
+    }
+    const int required = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.c_str(), -1,
+                                              nullptr, 0, nullptr, nullptr);
+    if (required <= 1) {
+        error = MakeError(ErrorCode::InvalidArchive, "イメージのパスをUTF-8へ変換できません", LastErrorCode());
+        return false;
+    }
+    std::string buffer(static_cast<std::size_t>(required), '\0');
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.c_str(), -1,
+                            buffer.data(), required, nullptr, nullptr) != required) {
+        error = MakeError(ErrorCode::InvalidArchive, "イメージのパスをUTF-8へ変換できません", LastErrorCode());
+        return false;
+    }
+    buffer.pop_back();
+    converted = std::move(buffer);
+    return true;
 }
 
 std::string UtcNow() {
@@ -357,6 +414,123 @@ bool QueryTargetLayouts(HANDLE process, DWORD process_id, DWORD page_size,
     return true;
 }
 
+bool ReadImageLayout(HANDLE process, const MODULEENTRY32W& module,
+                     ImageLayout& layout, ErrorInfo& error) {
+    if (module.modBaseAddr == nullptr || module.modBaseSize == 0) {
+        error = MakeError(ErrorCode::InvalidArchive, "Tool Helpが不正なイメージ範囲を返しました");
+        return false;
+    }
+    const wchar_t* path_end = std::find(module.szExePath, module.szExePath + MAX_PATH, L'\0');
+    if (path_end == module.szExePath + MAX_PATH) {
+        error = MakeError(ErrorCode::InvalidArchive, "モジュールパスがバッファー内で終端されていません");
+        return false;
+    }
+    std::string utf8_path;
+    if (!Utf8FromWide(std::wstring(module.szExePath, path_end), utf8_path, error)) return false;
+
+    IMAGE_DOS_HEADER dos{};
+    SIZE_T bytes_read = 0;
+    if (!ReadProcessMemory(process, module.modBaseAddr, &dos, sizeof(dos), &bytes_read) ||
+        bytes_read != sizeof(dos)) {
+        error = MakeError(ErrorCode::IoError, "対象イメージのDOSヘッダーを読み取れません", LastErrorCode());
+        return false;
+    }
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0) {
+        error = MakeError(ErrorCode::InvalidArchive, "対象イメージのDOSヘッダーが不正です");
+        return false;
+    }
+    const std::uint64_t nt_offset = static_cast<std::uint64_t>(dos.e_lfanew);
+    const std::uint64_t header_bytes = sizeof(IMAGE_NT_HEADERS);
+    if (nt_offset > module.modBaseSize || header_bytes > module.modBaseSize - nt_offset ||
+        reinterpret_cast<ULONG_PTR>(module.modBaseAddr) >
+            std::numeric_limits<ULONG_PTR>::max() - static_cast<ULONG_PTR>(nt_offset)) {
+        error = MakeError(ErrorCode::InvalidArchive, "対象イメージのPEヘッダー範囲が不正です");
+        return false;
+    }
+    IMAGE_NT_HEADERS headers{};
+    const auto* nt_address = reinterpret_cast<const void*>(
+        reinterpret_cast<ULONG_PTR>(module.modBaseAddr) + static_cast<ULONG_PTR>(nt_offset));
+    bytes_read = 0;
+    if (!ReadProcessMemory(process, nt_address, &headers, sizeof(headers), &bytes_read) ||
+        bytes_read != sizeof(headers)) {
+        error = MakeError(ErrorCode::IoError, "対象イメージのPEヘッダーを検証できません", LastErrorCode());
+        return false;
+    }
+    const std::uint64_t declared_header_bytes = sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) +
+        headers.FileHeader.SizeOfOptionalHeader;
+    if (headers.Signature != IMAGE_NT_SIGNATURE ||
+        headers.FileHeader.SizeOfOptionalHeader < sizeof(IMAGE_OPTIONAL_HEADER) ||
+        declared_header_bytes > module.modBaseSize - nt_offset ||
+        headers.OptionalHeader.SizeOfImage == 0 || headers.OptionalHeader.SizeOfImage > module.modBaseSize) {
+        error = MakeError(ErrorCode::InvalidArchive, "対象イメージのPEヘッダー範囲またはサイズが不正です");
+        return false;
+    }
+#if defined(_WIN64)
+    if (headers.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        headers.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+#else
+    if (headers.FileHeader.Machine != IMAGE_FILE_MACHINE_I386 ||
+        headers.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
+#endif
+        error = MakeError(ErrorCode::InvalidArchive, "PEヘッダーのアーキテクチャが取得Agentと一致しません");
+        return false;
+    }
+
+    layout.base = reinterpret_cast<ULONG_PTR>(module.modBaseAddr);
+    layout.path = std::move(utf8_path);
+    layout.timestamp = headers.FileHeader.TimeDateStamp;
+    layout.size_of_image = headers.OptionalHeader.SizeOfImage;
+    return true;
+}
+
+bool QueryImageLayouts(HANDLE process, DWORD process_id,
+                       std::vector<ImageLayout>& images, ErrorInfo& error) {
+    HANDLE snapshot = INVALID_HANDLE_VALUE;
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+        snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, process_id);
+        if (snapshot != INVALID_HANDLE_VALUE) break;
+        if (GetLastError() != ERROR_BAD_LENGTH || attempt + 1 == 8) {
+            error = MakeError(ErrorCode::IoError, "対象プロセスのモジュール一覧を取得できません", LastErrorCode());
+            return false;
+        }
+        Sleep(10);
+    }
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        error = MakeError(ErrorCode::IoError, "対象プロセスのモジュール一覧を取得できません", LastErrorCode());
+        return false;
+    }
+
+    MODULEENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    BOOL has_entry = Module32FirstW(snapshot, &entry);
+    if (!has_entry && GetLastError() != ERROR_NO_MORE_FILES) {
+        const DWORD code = GetLastError();
+        CloseHandle(snapshot);
+        error = MakeError(ErrorCode::IoError, "対象プロセスのモジュール一覧を読み取れません", code);
+        return false;
+    }
+    while (has_entry) {
+        ImageLayout image{};
+        if (!ReadImageLayout(process, entry, image, error)) {
+            CloseHandle(snapshot);
+            return false;
+        }
+        images.push_back(std::move(image));
+        entry.dwSize = sizeof(entry);
+        has_entry = Module32NextW(snapshot, &entry);
+    }
+    const DWORD enumeration_error = GetLastError();
+    CloseHandle(snapshot);
+    if (enumeration_error != ERROR_NO_MORE_FILES || images.empty()) {
+        error = MakeError(ErrorCode::IoError, "対象プロセスのモジュール一覧が空か、走査に失敗しました", enumeration_error);
+        return false;
+    }
+    std::sort(images.begin(), images.end(), [](const ImageLayout& left, const ImageLayout& right) {
+        return left.base < right.base;
+    });
+    return true;
+}
+
 std::string BuildMetadata(const MemorySnapshotSummary& summary,
                           const std::vector<ExcludedRange>& excluded,
                           const std::vector<ThreadLayout>& threads,
@@ -364,11 +538,11 @@ std::string BuildMetadata(const MemorySnapshotSummary& summary,
     std::ostringstream out;
     out << "{\n"
         << "  \"format\":\"sbxstate-memory-capture\",\n"
-        << "  \"format_version\":1,\n"
+        << "  \"format_version\":2,\n"
         << "  \"captured_utc\":\"" << UtcNow() << "\",\n"
         << "  \"process_id\":" << summary.process_id << ",\n"
         << "  \"architecture\":\"" << summary.architecture << "\",\n"
-        << "  \"capture_scope\":\"committed MEM_PRIVATE bytes; metadata-only classification for MEM_PRIVATE reserve, MEM_IMAGE, and MEM_MAPPED\",\n"
+        << "  \"capture_scope\":\"committed MEM_PRIVATE bytes; metadata-only classification for MEM_PRIVATE reserve, MEM_IMAGE, and MEM_MAPPED; MEM_IMAGE records include module path and PE layout metadata\",\n"
         << "  \"capture_complete\":" << (summary.capture_complete ? "true" : "false") << ",\n"
         << "  \"restore_ready\":false,\n"
         << "  \"thread_contexts_saved\":false,\n"
@@ -406,8 +580,16 @@ std::string BuildMetadata(const MemorySnapshotSummary& summary,
             << "\",\"protect\":" << region.protect
             << ",\"allocation_protect\":" << region.allocation_protect
             << ",\"capture_policy\":\"" << region.capture_policy
-            << "\",\"file\":\"" << region.file
-            << "\",\"saved_bytes\":" << region.saved_bytes
+            << "\",\"file\":\"" << region.file << "\",\"image_path\":";
+        if (region.has_image_metadata) out << "\"" << JsonEscape(region.image_path) << "\"";
+        else out << "null";
+        out << ",\"image_timestamp\":";
+        if (region.has_image_metadata) out << region.image_timestamp;
+        else out << "null";
+        out << ",\"size_of_image\":";
+        if (region.has_image_metadata) out << region.size_of_image;
+        else out << "null";
+        out << ",\"saved_bytes\":" << region.saved_bytes
             << ",\"skipped_bytes\":" << region.skipped_bytes
             << ",\"excluded_bytes\":" << region.excluded_bytes
             << ",\"unreadable_ranges\":[";
@@ -479,6 +661,12 @@ Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
     if (!QueryTargetLayouts(process, process_id, system.dwPageSize, excluded, threads, query_error)) {
         query_error.message += resume_with_error();
         return Result<MemorySnapshotSummary>::Failure(std::move(query_error));
+    }
+    std::vector<ImageLayout> image_layouts;
+    ErrorInfo image_error{};
+    if (!QueryImageLayouts(process, process_id, image_layouts, image_error)) {
+        image_error.message += resume_with_error();
+        return Result<MemorySnapshotSummary>::Failure(std::move(image_error));
     }
 
     const fs::path destination = fs::u8path(destination_directory);
@@ -568,6 +756,23 @@ Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
             record.protect = info.Protect;
             record.allocation_protect = info.AllocationProtect;
             record.capture_policy = CapturePolicyName(info.State, info.Type);
+            if (info.Type == MEM_IMAGE) {
+                const auto image = std::lower_bound(image_layouts.begin(), image_layouts.end(),
+                    record.allocation_base, [](const ImageLayout& candidate, ULONG_PTR image_base) {
+                        return candidate.base < image_base;
+                    });
+                if (image == image_layouts.end() || image->base != record.allocation_base) {
+                    const std::string resume_error = resume_with_error();
+                    fs::remove_all(staging, ec);
+                    return Result<MemorySnapshotSummary>::Failure(MakeError(
+                        ErrorCode::InvalidArchive,
+                        "MEM_IMAGE領域に対応するロード済みモジュールがありません。保存を中止しました" + resume_error));
+                }
+                record.has_image_metadata = true;
+                record.image_path = image->path;
+                record.image_timestamp = image->timestamp;
+                record.size_of_image = image->size_of_image;
+            }
             if (capture_private) {
                 std::ostringstream filename;
                 filename << "regions/region-" << std::setfill('0') << std::setw(6) << summary.private_regions << ".bin";
