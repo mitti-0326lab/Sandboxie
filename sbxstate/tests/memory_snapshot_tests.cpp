@@ -101,6 +101,56 @@ int wmain(int argc, wchar_t** argv) {
                   "metadata forbids restore use");
             Check(metadata.find("\"thread_contexts_saved\":false") != std::string::npos,
                   "metadata records missing thread contexts");
+
+            const fs::path box_source = root / L"memory-archive-box";
+            fs::create_directory(box_source, ec);
+            Check(!ec, "create box fixture for memory archive integration");
+            Check(WriteText(box_source / L"fixture.txt", "memory archive integration fixture"),
+                  "write box fixture for memory archive integration");
+            sbxstate::PackOptions pack_options;
+            pack_options.box_name = "MemoryCaptureTest";
+            pack_options.app_name = "SbxStateTestT1";
+            pack_options.target_json = "{\"executable\":\"SbxStateTestT1.exe\",\"arguments\":[],\"working_directory\":\"\",\"environment\":{}}";
+            pack_options.memory_snapshot_directory = snapshot_path.u8string();
+            const fs::path memory_archive = root / L"memory-roundtrip.sbxstate";
+            const auto packed = sbxstate::PackDirectory(box_source.u8string(), memory_archive.u8string(), pack_options);
+            Check(packed.ok, packed.ok ? "pack captured memory into .sbxstate" : packed.error.message.c_str());
+            if (packed.ok) {
+                const auto verified = sbxstate::VerifyArchive(memory_archive.u8string());
+                Check(verified.ok, verified.ok ? "verify captured memory archive" : verified.error.message.c_str());
+                bool has_memory_metadata = false;
+                bool has_memory_regions = false;
+                if (verified.ok) {
+                    for (const auto& entry : verified.value.entries) {
+                        if (entry.path == "memory/regions.json") has_memory_metadata = true;
+                        if (entry.path.rfind("memory/regions/region-", 0) == 0) has_memory_regions = true;
+                    }
+                }
+                Check(has_memory_metadata && has_memory_regions,
+                      ".sbxstate manifest includes captured memory metadata and regions");
+
+                const fs::path restored_archive = root / L"memory-archive-restored";
+                const auto extracted = sbxstate::ExtractArchive(memory_archive.u8string(), restored_archive.u8string());
+                Check(extracted.ok, extracted.ok ? "extract captured memory archive" : extracted.error.message.c_str());
+                if (extracted.ok) {
+                    const fs::path extracted_memory = restored_archive / L"memory";
+                    const std::string extracted_metadata = ReadText(extracted_memory / L"regions.json");
+                    Check(extracted_metadata.find("\"restore_ready\":false") != std::string::npos,
+                          "archived memory metadata remains explicitly non-restorable");
+                    bool archived_marker_found = false;
+                    std::error_code scan_error;
+                    for (fs::recursive_directory_iterator it(extracted_memory / L"regions", scan_error), end;
+                         !scan_error && it != end; it.increment(scan_error)) {
+                        if (!it->is_regular_file(scan_error) || scan_error) continue;
+                        if (ReadText(it->path()).find(marker) != std::string::npos) {
+                            archived_marker_found = true;
+                            break;
+                        }
+                    }
+                    Check(archived_marker_found,
+                          ".sbxstate preserves captured process-memory marker through extract");
+                }
+            }
         }
 
         sbxstate::MemorySnapshotOptions tiny_limit{};
