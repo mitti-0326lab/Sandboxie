@@ -12,16 +12,29 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
 
 namespace {
 
+struct ModuleBase {
+    std::string name;
+    std::uint64_t base{0};
+
+    bool operator==(const ModuleBase& other) const noexcept {
+        return name == other.name && base == other.base;
+    }
+};
+
 struct AddressSet {
     std::array<std::uint64_t, 9> values{};
+    std::vector<ModuleBase> modules;
 
-    bool operator==(const AddressSet& other) const noexcept { return values == other.values; }
+    bool operator==(const AddressSet& other) const noexcept {
+        return values == other.values && modules == other.modules;
+    }
 };
 
 struct RetryResult {
@@ -50,6 +63,26 @@ std::wstring QuoteArgument(const std::wstring& value) {
     return quoted;
 }
 
+bool IsHexDigit(char character) {
+    return (character >= '0' && character <= '9') ||
+           (character >= 'a' && character <= 'f') ||
+           (character >= 'A' && character <= 'F');
+}
+
+bool ParseHexAddress(const std::string& text, std::uint64_t& value) {
+    if (text.empty() || text.size() > sizeof(std::uint64_t) * 2 ||
+        !std::all_of(text.begin(), text.end(), IsHexDigit)) return false;
+    try {
+        std::size_t consumed = 0;
+        const unsigned long long parsed = std::stoull(text, &consumed, 16);
+        if (consumed != text.size()) return false;
+        value = static_cast<std::uint64_t>(parsed);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 bool ReadAddressSet(const fs::path& path, AddressSet& result) {
     std::ifstream input(path, std::ios::binary);
     std::string line;
@@ -57,17 +90,25 @@ bool ReadAddressSet(const fs::path& path, AddressSet& result) {
     std::istringstream fields(line);
     for (std::size_t i = 0; i < result.values.size(); ++i) {
         std::string value;
-        if (!std::getline(fields, value, '\t') || value.empty()) return false;
-        try {
-            std::size_t consumed = 0;
-            result.values[i] = std::stoull(value, &consumed, 16);
-            if (consumed != value.size()) return false;
-        } catch (...) {
-            return false;
-        }
+        if (!std::getline(fields, value, '\t') || !ParseHexAddress(value, result.values[i])) return false;
     }
     std::string extra;
-    return !std::getline(fields, extra, '\t') || extra.empty();
+    if (std::getline(fields, extra, '\t')) return false;
+    while (std::getline(input, line)) {
+        const std::size_t separator = line.find('\t');
+        if (line.size() > 2048 || separator == std::string::npos || separator == 0 ||
+            line.find('\t', separator + 1) != std::string::npos || separator + 1 == line.size())
+            return false;
+        ModuleBase module;
+        module.name = line.substr(0, separator);
+        if (!ParseHexAddress(line.substr(separator + 1), module.base) || module.base == 0) return false;
+        if (std::find(result.modules.begin(), result.modules.end(), module) != result.modules.end()) return false;
+        result.modules.push_back(std::move(module));
+    }
+    std::sort(result.modules.begin(), result.modules.end(), [](const ModuleBase& left, const ModuleBase& right) {
+        return left.name == right.name ? left.base < right.base : left.name < right.name;
+    });
+    return input.eof() && !input.bad() && result.modules.size() >= 4;
 }
 
 bool RunOnce(const fs::path& executable, unsigned launch_id, AddressSet& result, std::wstring& error) {
@@ -179,7 +220,13 @@ void WriteSample(std::ostream& output, const AddressSet& sample) {
         if (i != 0) output << ',';
         output << '\"' << names[i] << "\":\"" << Hex(sample.values[i]) << '\"';
     }
-    output << '}';
+    output << ",\"modules\":[";
+    for (std::size_t i = 0; i < sample.modules.size(); ++i) {
+        if (i != 0) output << ',';
+        output << "{\"name\":\"" << sample.modules[i].name
+               << "\",\"base\":\"" << Hex(sample.modules[i].base) << "\"}";
+    }
+    output << "]}";
 }
 
 unsigned CountMatches(const std::vector<AddressSet>& samples, const AddressSet& reference) {
@@ -212,7 +259,8 @@ bool WriteJsonReport(const fs::path& output_path, unsigned runs, unsigned retry_
 #else
     constexpr const char* architecture = "x86";
 #endif
-    output << "{\"architecture\":\"" << architecture << "\",\"runs\":" << runs << ",\"normal\":";
+    output << "{\"format\":\"sbxstate-aslr-spike\",\"format_version\":2,\"architecture\":\""
+           << architecture << "\",\"runs\":" << runs << ",\"normal\":";
     WriteScenario(output, normal);
     if (fixed != nullptr) {
         output << ",\"dynamicbase_disabled_build\":";

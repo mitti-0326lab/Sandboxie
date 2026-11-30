@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <tlhelp32.h>
 #include <winternl.h>
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -45,6 +47,49 @@ bool WriteLayoutReport(const std::wstring& output_path) {
     const auto stack_limit = reinterpret_cast<std::uintptr_t>(tib->StackLimit);
     const auto heap = reinterpret_cast<std::uintptr_t>(GetProcessHeap());
 
+    HANDLE module_snapshot = INVALID_HANDLE_VALUE;
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+        module_snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+        if (module_snapshot != INVALID_HANDLE_VALUE) break;
+        if (GetLastError() != ERROR_BAD_LENGTH || attempt + 1 == 8) return false;
+        Sleep(10);
+    }
+    if (module_snapshot == INVALID_HANDLE_VALUE) return false;
+    std::vector<std::pair<std::string, std::uint64_t>> modules;
+    MODULEENTRY32W module{};
+    module.dwSize = sizeof(module);
+    BOOL has_module = Module32FirstW(module_snapshot, &module);
+    if (!has_module) {
+        CloseHandle(module_snapshot);
+        return false;
+    }
+    do {
+        const int utf8_size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, module.szModule,
+                                                   -1, nullptr, 0, nullptr, nullptr);
+        if (utf8_size <= 1) {
+            CloseHandle(module_snapshot);
+            return false;
+        }
+        std::string name(static_cast<std::size_t>(utf8_size), '\0');
+        if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, module.szModule, -1,
+                                name.data(), utf8_size, nullptr, nullptr) != utf8_size) {
+            CloseHandle(module_snapshot);
+            return false;
+        }
+        name.pop_back();
+        modules.emplace_back(std::move(name),
+                             static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(module.modBaseAddr)));
+        module.dwSize = sizeof(module);
+        has_module = Module32NextW(module_snapshot, &module);
+    } while (has_module);
+    const DWORD module_error = GetLastError();
+    CloseHandle(module_snapshot);
+    if (module_error != ERROR_NO_MORE_FILES) return false;
+    std::sort(modules.begin(), modules.end(), [](const auto& left, const auto& right) {
+        return left.first == right.first ? left.second < right.second : left.first < right.first;
+    });
+    if (modules.size() < 4) return false;
+
     std::ofstream output(std::filesystem::path(output_path), std::ios::binary | std::ios::trunc);
     if (!output) return false;
     output << std::hex << image << '\t'
@@ -52,6 +97,7 @@ bool WriteLayoutReport(const std::wstring& output_path) {
            << reinterpret_cast<std::uintptr_t>(kernel32) << '\t'
            << reinterpret_cast<std::uintptr_t>(user32) << '\t'
            << peb << '\t' << teb << '\t' << stack_base << '\t' << stack_limit << '\t' << heap << '\n';
+    for (const auto& loaded : modules) output << loaded.first << '\t' << std::hex << loaded.second << '\n';
     output.flush();
     return static_cast<bool>(output);
 }
