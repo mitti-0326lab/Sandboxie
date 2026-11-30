@@ -205,6 +205,7 @@ void CSbieView::CreateMenu()
 			m_pMenuRunMailer = m_pMenuRunTools->addAction(CSandMan::GetIcon("Email"), tr("Default eMail Client"), this, SLOT(OnSandBoxAction()));
 
 			m_pMenuRunExplorer = m_pMenuRunTools->addAction(CSandMan::GetIcon("Explore"), tr("Windows Explorer"), this, SLOT(OnSandBoxAction()));
+			m_pMenuRunBoxFile = m_pMenuRunTools->addAction(CSandMan::GetIcon("Run"), tr("Run Program from Sandbox Files"), this, SLOT(OnSandBoxAction()));
 			m_pMenuRunRegEdit = m_pMenuRunTools->addAction(CSandMan::GetIcon("RegEdit"), tr("Registry Editor"), this, SLOT(OnSandBoxAction()));
 			m_pMenuRunAppWiz = m_pMenuRunTools->addAction(CSandMan::GetIcon("Software"), tr("Programs and Features"), this, SLOT(OnSandBoxAction()));
 			
@@ -369,12 +370,13 @@ void CSbieView::CreateOldMenu()
 			m_pMenuRunStart->addAction(CSandMan::GetIcon("StartMenu"), tr("(Host) Start Menu"), this, SLOT(OnSandBoxAction()));
 			m_pMenuRunStart->addSeparator();
 		}
-		else
-			m_pMenuRunStart = NULL;
-		m_pMenuRunExplorer = m_pMenuRun->addAction(CSandMan::GetIcon("Explore"), tr("Run Windows Explorer"), this, SLOT(OnSandBoxAction()));
-		m_pMenuRunCmd = NULL;
-		m_pMenuRunTools = NULL;
-			m_pMenuRunCmdAdmin = NULL;
+			else
+				m_pMenuRunStart = NULL;
+			m_pMenuRunExplorer = m_pMenuRun->addAction(CSandMan::GetIcon("Explore"), tr("Run Windows Explorer"), this, SLOT(OnSandBoxAction()));
+			m_pMenuRunBoxFile = m_pMenuRun->addAction(CSandMan::GetIcon("Run"), tr("Run Program from Sandbox Files"), this, SLOT(OnSandBoxAction()));
+			m_pMenuRunCmd = NULL;
+			m_pMenuRunTools = NULL;
+				m_pMenuRunCmdAdmin = NULL;
 #ifdef _WIN64
 			m_pMenuRunCmd32 = NULL;
 #endif
@@ -1474,6 +1476,51 @@ void CSbieView::OnSandBoxAction(QAction* Action, const QList<CSandBoxPtr>& SandB
 
 	if (SandBoxes.isEmpty())
 		return;
+	auto RunProgramFromSandboxFiles = [this, &SandBoxes, &Results]()
+	{
+		const CSandBoxPtr& pBox = SandBoxes.first();
+		const QString BoxFileRoot = pBox->GetFileRoot();
+		QString FileRoot = BoxFileRoot;
+		if (FileRoot.isEmpty())
+		{
+			QMessageBox::warning(this, "Sandboxie-Plus", tr("The sandbox file root is unavailable."));
+			return;
+		}
+		FileRoot = QDir::cleanPath(FileRoot).replace("/", "\\");
+		const QString DriveRoot = QDir::cleanPath(FileRoot + "\\drive").replace("/", "\\");
+		if (!QDir(DriveRoot).exists())
+		{
+			QMessageBox::warning(this, "Sandboxie-Plus", tr("The sandbox drive folder does not exist."));
+			return;
+		}
+
+		QString Selected = QFileDialog::getOpenFileName(this, tr("Select an application from the sandbox"),
+			DriveRoot, tr("Applications (*.exe)"));
+		if (Selected.isEmpty())
+			return;
+
+		Selected = QDir::cleanPath(Selected).replace("/", "\\");
+		const QString DrivePrefix = DriveRoot + "\\";
+		const QFileInfo SelectedInfo(Selected);
+		if (!Selected.startsWith(DrivePrefix, Qt::CaseInsensitive) || !SelectedInfo.isFile() ||
+			SelectedInfo.isSymLink() || SelectedInfo.suffix().compare("exe", Qt::CaseInsensitive) != 0)
+		{
+			QMessageBox::warning(this, "Sandboxie-Plus", tr("Select an executable file inside this sandbox's drive folder."));
+			return;
+		}
+
+		QString MappingRoot = BoxFileRoot;
+		if (MappingRoot.endsWith("\\"))
+			MappingRoot.chop(1);
+		const QString MappingPath = MappingRoot + Selected.mid(DriveRoot.length());
+		const QString VirtualPath = theAPI->GetRealPath(pBox.data(), MappingPath);
+		if (VirtualPath.isEmpty())
+		{
+			QMessageBox::warning(this, "Sandboxie-Plus", tr("The selected file could not be mapped to a sandbox path."));
+			return;
+		}
+		Results.append(theGUI->RunStart(pBox->GetName(), "\"" + VirtualPath + "\""));
+	};
 	if (Action == m_pStopAsync)
 	{
 		foreach(const CSandBoxPtr& pBox, SandBoxes)
@@ -1507,8 +1554,14 @@ void CSbieView::OnSandBoxAction(QAction* Action, const QList<CSandBoxPtr>& SandB
 				theConf->SetValue("Options/BoxedExplorerInfo", false);
 		}
 
-		Results.append(theGUI->RunStart(SandBoxes.first()->GetName(), "explorer.exe /e,::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"));
+		SB_RESULT(quint32) ExplorerStatus = theGUI->RunStart(SandBoxes.first()->GetName(), "explorer.exe /e,::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
+		if (ExplorerStatus)
+			Results.append(ExplorerStatus);
+		else
+			RunProgramFromSandboxFiles();
 	}
+	else if (Action == m_pMenuRunBoxFile)
+		RunProgramFromSandboxFiles();
 	else if (Action == m_pMenuRunRegEdit)
 		Results.append(theGUI->RunStart(SandBoxes.first()->GetName(), "regedit.exe"));
 	else if (Action == m_pMenuRunAppWiz)

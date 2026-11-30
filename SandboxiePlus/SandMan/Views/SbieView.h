@@ -193,6 +193,7 @@ private:
 	QAction*				m_pMenuRunMailer;
 	QMenu*					m_pMenuRunTools;
 	QAction*				m_pMenuRunExplorer;
+	QAction*				m_pMenuRunBoxFile;
 	QAction*				m_pMenuRunRegEdit;
 	QAction*				m_pMenuRunAppWiz;
 	QAction*				m_pMenuAutoRun;

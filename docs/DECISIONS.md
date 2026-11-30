@@ -31,7 +31,7 @@
 
 ## 未実装・未検証
 
-- SandManの右クリックメニュー、ターゲット選択、プロセス追跡、名前付きパイプAgent、box内起動、進捗ダイアログとの接続は未実装。
+- SandManのFreeze/Restore向け右クリックメニュー、ターゲット選択、プロセス追跡、Agent IPC、進捗UIとの接続は未実装。`SbieView`には既存Explorer起動失敗時および「Standard Applications」から選べる、`FileRoot\drive`配下の`.exe`起動ランチャーのみ追加した。これはWindowsで未ビルド・未実行で、凍結・復元・停止確認機能ではない。
 - ASLRスパイク計測プログラムは追加したが、Windows実機のx64／x86それぞれ20回の測定は未実施。記録対象は主要9アドレスと各起動時点のロード済み全モジュール名・ベースアドレスであり、全スレッド・モジュールパス等の保存やメモリ復元の成立を証明しない。
 - `restore-tier-a`とRegistry Only CLIは既存ディレクトリに対する試作だが、Sandboxieサービスにプロセス終了を命じたり、RegHiveのアンロードを待ったり、設定からFileRootPathを解決したりはしない。確認フラグは呼び出し側の申告にすぎず、実ボックスに対するFreeze/Restore/Reset操作として扱ってはならない。
 - baselineは名前・メモ付き`.sbxbase`世代を保存し、Windowsでは最終パスの正規化・case-insensitive識別とstore内OS lockにより、別名パスや並行保存による世代上限回避を防ぐ。`reset-to-baseline`は適用時にも同じ読み込みでBaseline種別を要求し、検証後のState archive差し替えを拒否する。Tier Aで`box/`だけを適用し、直前のボックス全体を兄弟`.sbxbak-*`へ保持する。Linux CTest・CLI・並行保存smoke、およびWindows x86/x64 [run 46467054464](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46467054464)のBuild・CTest・Probe・CLI smokeが成功し、case-alias拒否、baseline metadata・上限・巻き戻し・backup保持を確認した。危険操作の確認UI、世代一覧・選択UI、Sandboxie実状態確認、実ボックスのReset連携は未実装。

@@ -4,7 +4,7 @@
 
 `SbxState`は、Sandboxieに依存しないC++17のアーカイブ基盤です。停止済みのテスト用ボックス内容をZstandard圧縮された`.sbxstate`として保存し、SHA-256と形式を検証してから、**新規の空き先**へ展開できます。名前・メモ付き世代として`.sbxbase`を専用ストアへ保存し、検証後にTier Aで巻き戻すCLI試作もあります。Windowsには、同一ユーザー・同一セッションの指定プロセスからコミット済み`MEM_PRIVATE`、書き込み可能な`MEM_IMAGE`、コミット済み`MEM_MAPPED`の内容、ネイティブ形式のスレッド`CONTEXT`、ロード済みモジュール一覧を保存する試作を追加しました。完全にゼロのページは対応ファイルシステムでスパース化します。予約`MEM_PRIVATE`と読み取り専用`MEM_IMAGE`は分類・配置情報のみです。`MEM_MAPPED`はバイト列を取得しますが共有関係を維持せず、保存データは復元できません。
 
-現在の実装はCLIのみです。Tier Aのディレクトリ差し替え、baseline世代保存・巻き戻し、Registry Onlyのファイル退避・復旧はいずれもプロトタイプで、Sandboxieのプロセス停止・`RegHive`アンロード確認、設定からの`FileRootPath`取得、SandMan連携はありません。停止・アンロードの確認フラグは呼び出し側の申告にすぎません。`restore-tier-a`、`save-baseline`、`reset-to-baseline`、`reset-registry-only`、`restore-registry-backup`は、使い捨てテストフォルダーだけに使用してください。baseline世代上限に達した場合は新規保存を拒否し、既存世代を自動削除しません。巻き戻し時も直前の全体状態を兄弟`.sbxbak-*`へ保持し、上限到達時は操作を拒否します。Registry Onlyは`RegHive`と`RegHive.LOG*`だけを兄弟の非公開バックアップへ原子的に移動し、他のボックスファイルを変更しません。メモリ取得はプロセスを一時停止してページを読み取るため、機密情報を含む可能性があり、取得後の復元もできません。
+凍結・復元は現在もCLI試作のみです。既存SandManの`SbieView`には、`FileRoot\drive`配下から`.exe`を選択して`RunStart`で起動する簡易ランチャーを追加しましたが、Windowsで未ビルド・未実行であり、保存・復元・停止確認機能ではありません。Tier Aのディレクトリ差し替え、baseline世代保存・巻き戻し、Registry Onlyのファイル退避・復旧はいずれもプロトタイプで、Sandboxieのプロセス停止・`RegHive`アンロード確認、設定からの`FileRootPath`取得、SandManとの凍結・復元連携はありません。停止・アンロードの確認フラグは呼び出し側の申告にすぎません。`restore-tier-a`、`save-baseline`、`reset-to-baseline`、`reset-registry-only`、`restore-registry-backup`は、使い捨てテストフォルダーだけに使用してください。baseline世代上限に達した場合は新規保存を拒否し、既存世代を自動削除しません。巻き戻し時も直前の全体状態を兄弟`.sbxbak-*`へ保持し、上限到達時は操作を拒否します。Registry Onlyは`RegHive`と`RegHive.LOG*`だけを兄弟の非公開バックアップへ原子的に移動し、他のボックスファイルを変更しません。メモリ取得はプロセスを一時停止してページを読み取るため、機密情報を含む可能性があり、取得後の復元もできません。
 
 ## ビルド
 
