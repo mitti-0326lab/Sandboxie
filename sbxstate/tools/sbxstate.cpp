@@ -198,6 +198,7 @@ int CaptureMemory(const std::vector<std::string>& args) {
               << " (payload-regions=" << result.value.payload_regions
               << ", private-regions=" << result.value.private_regions
               << ", writable-image-regions=" << result.value.writable_image_regions
+              << ", mapped-regions=" << result.value.mapped_regions
               << ", bytes=" << result.value.bytes_saved
               << ", skipped=" << result.value.bytes_skipped
               << ", complete=" << (result.value.capture_complete ? "yes" : "no")
@@ -206,7 +207,14 @@ int CaptureMemory(const std::vector<std::string>& args) {
         " payload-regions=" + std::to_string(result.value.payload_regions) +
         " private-regions=" + std::to_string(result.value.private_regions) +
         " writable-image-regions=" + std::to_string(result.value.writable_image_regions) +
+        " mapped-regions=" + std::to_string(result.value.mapped_regions) +
         " complete=" + (result.value.capture_complete ? "true" : "false"));
+    if (result.value.mapped_regions != 0) {
+        const std::string warning =
+            "MEM_MAPPED bytes were captured as data; shared-section relationships are not preserved";
+        std::cerr << "Warning: " << warning << ".\n";
+        Log("warning " + warning);
+    }
     return 0;
 }
 #else

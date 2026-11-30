@@ -14,7 +14,7 @@
 namespace sbxstate {
 
 struct MemorySnapshotOptions {
-    // Bounds the total data-file payload from committed MEM_PRIVATE and writable MEM_IMAGE.
+    // Bounds the total payload from committed MEM_PRIVATE, writable MEM_IMAGE, and MEM_MAPPED.
     std::uint64_t max_captured_bytes{2ULL * 1024 * 1024 * 1024};
     // Bounds all recorded regions, including metadata-only image/mapped/reserved regions.
     std::uint32_t max_regions{10000};
@@ -29,9 +29,11 @@ struct MemorySnapshotSummary {
     std::uint64_t payload_regions{0};
     std::uint64_t private_regions{0};
     std::uint64_t writable_image_regions{0};
+    std::uint64_t mapped_regions{0};
     std::uint64_t captured_region_bytes{0};
     std::uint64_t private_committed_bytes{0};
     std::uint64_t writable_image_bytes{0};
+    std::uint64_t mapped_bytes{0};
     std::uint64_t bytes_saved{0};
     std::uint64_t bytes_skipped{0};
     std::uint64_t system_bytes_excluded{0};
@@ -41,8 +43,9 @@ struct MemorySnapshotSummary {
     bool restore_ready{false};
 };
 
-// Captures committed MEM_PRIVATE pages from a process that the caller has already
-// opened with query/read/suspend rights. The API rejects the current process, suspends
+// Captures committed MEM_PRIVATE, writable MEM_IMAGE, and committed MEM_MAPPED bytes
+// from a process that the caller has already opened with query/read/suspend rights.
+// Mapped-section sharing is not preserved. The API rejects the current process, suspends
 // the target during capture, resumes it before publishing, and writes to a new,
 // owner-protected directory atomically. It does not restore a process.
 Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(

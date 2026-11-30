@@ -208,6 +208,9 @@ int wmain(int argc, wchar_t** argv) {
         constexpr char marker[] = "SBXSTATE_MEMORY_CAPTURE_TEST_MARKER_7F3A92C1";
         auto* marker_bytes = static_cast<volatile char*>(marker_allocation);
         for (std::size_t i = 0; i < sizeof(marker); ++i) marker_bytes[i] = marker[i];
+        constexpr char mapped_marker[] = "SBXSTATE_MAPPED_CAPTURE_TEST_MARKER_8A6D3F10";
+        auto* mapped_bytes = static_cast<volatile char*>(mapped_allocation);
+        for (std::size_t i = 0; i < sizeof(mapped_marker); ++i) mapped_bytes[i] = mapped_marker[i];
     }
 
     std::vector<std::uint64_t> heap_state;

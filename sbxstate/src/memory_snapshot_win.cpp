@@ -127,6 +127,7 @@ const char* CapturePolicyName(DWORD state, DWORD type, DWORD protect) {
     if (state == MEM_RESERVE && type == MEM_PRIVATE) return "record_private_reservation_only";
     if (state == MEM_COMMIT && type == MEM_IMAGE && IsWritableImageProtection(protect))
         return "capture_writable_image_bytes";
+    if (state == MEM_COMMIT && type == MEM_MAPPED) return "capture_mapped_bytes_sharing_not_preserved";
     if (type == MEM_IMAGE) return "record_image_layout_only";
     if (type == MEM_MAPPED) return "record_mapped_layout_only";
     return "record_metadata_only";
@@ -552,11 +553,11 @@ std::string BuildMetadata(const MemorySnapshotSummary& summary,
     std::ostringstream out;
     out << "{\n"
         << "  \"format\":\"sbxstate-memory-capture\",\n"
-        << "  \"format_version\":3,\n"
+        << "  \"format_version\":4,\n"
         << "  \"captured_utc\":\"" << UtcNow() << "\",\n"
         << "  \"process_id\":" << summary.process_id << ",\n"
         << "  \"architecture\":\"" << summary.architecture << "\",\n"
-        << "  \"capture_scope\":\"committed MEM_PRIVATE bytes and writable committed MEM_IMAGE bytes; metadata-only classification for MEM_PRIVATE reserve, read-only MEM_IMAGE, and MEM_MAPPED; MEM_IMAGE records include module path and PE layout metadata\",\n"
+        << "  \"capture_scope\":\"committed MEM_PRIVATE bytes, writable committed MEM_IMAGE bytes, and committed MEM_MAPPED bytes; mapped-section sharing is not preserved; MEM_IMAGE records include module path and PE layout metadata\",\n"
         << "  \"capture_complete\":" << (summary.capture_complete ? "true" : "false") << ",\n"
         << "  \"restore_ready\":false,\n"
         << "  \"thread_contexts_saved\":false,\n"
@@ -567,9 +568,11 @@ std::string BuildMetadata(const MemorySnapshotSummary& summary,
         << ",\"payload_regions\":" << summary.payload_regions
         << ",\"private_regions\":" << summary.private_regions
         << ",\"writable_image_regions\":" << summary.writable_image_regions
+        << ",\"mapped_regions\":" << summary.mapped_regions
         << ",\"captured_region_bytes\":" << summary.captured_region_bytes
         << ",\"private_committed_bytes\":" << summary.private_committed_bytes
         << ",\"writable_image_bytes\":" << summary.writable_image_bytes
+        << ",\"mapped_bytes\":" << summary.mapped_bytes
         << ",\"bytes_saved\":" << summary.bytes_saved
         << ",\"bytes_skipped\":" << summary.bytes_skipped
         << ",\"system_bytes_excluded\":" << summary.system_bytes_excluded << "},\n"
@@ -606,6 +609,9 @@ std::string BuildMetadata(const MemorySnapshotSummary& summary,
         else out << "null";
         out << ",\"size_of_image\":";
         if (region.has_image_metadata) out << region.size_of_image;
+        else out << "null";
+        out << ",\"sharing_preserved\":";
+        if (region.type == MEM_MAPPED) out << "false";
         else out << "null";
         out << ",\"saved_bytes\":" << region.saved_bytes
             << ",\"skipped_bytes\":" << region.skipped_bytes
@@ -754,7 +760,8 @@ Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
             const bool capture_private = info.State == MEM_COMMIT && info.Type == MEM_PRIVATE;
             const bool capture_writable_image = info.State == MEM_COMMIT && info.Type == MEM_IMAGE &&
                 IsWritableImageProtection(info.Protect);
-            const bool capture_payload = capture_private || capture_writable_image;
+            const bool capture_mapped = info.State == MEM_COMMIT && info.Type == MEM_MAPPED;
+            const bool capture_payload = capture_private || capture_writable_image || capture_mapped;
             if (regions.size() >= options.max_regions) {
                 const std::string resume_error = resume_with_error();
                 fs::remove_all(staging, ec);
@@ -867,6 +874,10 @@ Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
                 if (capture_writable_image) {
                     ++summary.writable_image_regions;
                     summary.writable_image_bytes += info.RegionSize;
+                }
+                if (capture_mapped) {
+                    ++summary.mapped_regions;
+                    summary.mapped_bytes += info.RegionSize;
                 }
             }
             regions.push_back(std::move(record));
