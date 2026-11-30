@@ -1,0 +1,47 @@
+#pragma once
+
+#include "sbxstate/archive.hpp"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+namespace sbxstate {
+
+struct MemorySnapshotOptions {
+    // Fail closed rather than silently producing an unexpectedly large dump.
+    std::uint64_t max_committed_private_bytes{2ULL * 1024 * 1024 * 1024};
+    std::uint32_t max_regions{10000};
+};
+
+struct MemorySnapshotSummary {
+    std::uint32_t process_id{0};
+    std::string architecture;
+    std::uint64_t regions_scanned{0};
+    std::uint64_t private_regions{0};
+    std::uint64_t private_committed_bytes{0};
+    std::uint64_t bytes_saved{0};
+    std::uint64_t bytes_skipped{0};
+    std::uint64_t system_bytes_excluded{0};
+    bool capture_complete{false};
+    // This first capture slice intentionally cannot be restored: threads, handles,
+    // modules, boot identity, and address-layout validation are not captured yet.
+    bool restore_ready{false};
+};
+
+// Captures committed MEM_PRIVATE pages from a process that the caller has already
+// opened with query/read/suspend rights. The API rejects the current process, suspends
+// the target during capture, resumes it before publishing, and writes to a new,
+// owner-protected directory atomically. It does not restore a process.
+Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
+    HANDLE process,
+    const std::string& destination_directory,
+    const MemorySnapshotOptions& options = {});
+
+} // namespace sbxstate
+#endif // _WIN32

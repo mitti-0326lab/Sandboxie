@@ -61,13 +61,16 @@ bool WriteLayoutReport(const std::wstring& output_path) {
 int wmain(int argc, wchar_t** argv) {
     std::wstring report_path;
     std::wstring append_path;
+    std::wstring exit_file;
     unsigned long seconds = 0;
+    bool allocate_memory_marker = false;
     for (int i = 1; i < argc; ++i) {
         const std::wstring argument = argv[i];
-        if ((argument == L"--spike-report" || argument == L"--file" || argument == L"--seconds") && i + 1 < argc) {
+        if ((argument == L"--spike-report" || argument == L"--file" || argument == L"--seconds" || argument == L"--exit-on-file") && i + 1 < argc) {
             const std::wstring value = argv[++i];
             if (argument == L"--spike-report") report_path = value;
             else if (argument == L"--file") append_path = value;
+            else if (argument == L"--exit-on-file") exit_file = value;
             else {
                 try {
                     if (value.empty() || std::any_of(value.begin(), value.end(),
@@ -78,8 +81,10 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 catch (...) { std::wcerr << L"Invalid --seconds value.\n"; return 2; }
             }
+        } else if (argument == L"--memory-marker") {
+            allocate_memory_marker = true;
         } else {
-            std::wcerr << L"Usage: SbxStateTestT1|T2 [--spike-report FILE] [--file FILE] [--seconds N]\n";
+            std::wcerr << L"Usage: SbxStateTestT1|T2 [--spike-report FILE] [--file FILE] [--seconds N] [--memory-marker] [--exit-on-file PATH]\n";
             return 2;
         }
     }
@@ -107,10 +112,26 @@ int wmain(int argc, wchar_t** argv) {
     (void)append_path;
 #endif
 
+    void* marker_allocation = nullptr;
+    if (allocate_memory_marker) {
+        marker_allocation = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (marker_allocation == nullptr) {
+            std::wcerr << L"Could not allocate the memory capture test marker.\n";
+            return 1;
+        }
+        constexpr char marker[] = "SBXSTATE_MEMORY_CAPTURE_TEST_MARKER_7F3A92C1";
+        auto* marker_bytes = static_cast<volatile char*>(marker_allocation);
+        for (std::size_t i = 0; i < sizeof(marker); ++i) marker_bytes[i] = marker[i];
+    }
+
     std::vector<std::uint64_t> heap_state;
     const auto started = std::chrono::steady_clock::now();
     std::uint64_t count = 0;
     while (seconds == 0 || count < seconds) {
+        if (!exit_file.empty()) {
+            std::error_code ec;
+            if (std::filesystem::exists(std::filesystem::path(exit_file), ec) && !ec) break;
+        }
         ++count;
         heap_state.push_back(count * 17U + 3U);
         const std::string line = "count=" + std::to_string(count) +
@@ -126,5 +147,6 @@ int wmain(int argc, wchar_t** argv) {
         if (seconds != 0 && std::chrono::steady_clock::now() - started >= std::chrono::seconds(seconds)) break;
         Sleep(1000);
     }
+    if (marker_allocation != nullptr) VirtualFree(marker_allocation, 0, MEM_RELEASE);
     return 0;
 }

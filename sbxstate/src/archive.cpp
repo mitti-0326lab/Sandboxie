@@ -1133,8 +1133,11 @@ Result<ArchiveInfo> ProcessArchive(const fs::path& archive_path,
     std::set<PathKey, PathKeyLess> paths_with_descendants;
     std::string manifest;
     std::string target_json;
+    std::string memory_metadata;
     bool saw_target = false;
     bool saw_box = false;
+    bool saw_memory = false;
+    bool saw_memory_metadata = false;
     bool saw_manifest = false;
     std::uint32_t record_count = 0;
     const std::uint64_t max_manifest_bytes = std::min(options.max_manifest_bytes, kDefaultMaxManifestBytes);
@@ -1210,6 +1213,14 @@ Result<ArchiveInfo> ProcessArchive(const fs::path& archive_path,
         if (path == "target.json") saw_target = true;
         if (path == "box") saw_box = true;
         if (path == "box/" || path.rfind("box/", 0) == 0) saw_box = true;
+        if (path == "memory" || path.rfind("memory/", 0) == 0) saw_memory = true;
+        if (path == "memory/regions.json") {
+            if (directory || size > kDefaultMaxManifestBytes) {
+                return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::LimitExceeded, "memory/regions.jsonの形式またはサイズ上限が不正です"));
+            }
+            memory_metadata.resize(static_cast<std::size_t>(size));
+            saw_memory_metadata = true;
+        }
 
         fs::path output_path;
         ExclusiveOutputFile output;
@@ -1243,6 +1254,7 @@ Result<ArchiveInfo> ProcessArchive(const fs::path& archive_path,
         std::uint64_t remaining = size;
         std::array<std::uint8_t, kIoChunk> buffer{};
         std::size_t manifest_offset = 0;
+        std::size_t memory_metadata_offset = 0;
         while (remaining > 0) {
             const std::size_t amount = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, buffer.size()));
             auto data_read = reader.ReadExact(buffer.data(), amount);
@@ -1254,6 +1266,10 @@ Result<ArchiveInfo> ProcessArchive(const fs::path& archive_path,
             } else if (record_count == 2) {
                 const std::size_t target_offset = static_cast<std::size_t>(size - remaining);
                 std::copy_n(reinterpret_cast<const char*>(buffer.data()), amount, target_json.begin() + static_cast<std::ptrdiff_t>(target_offset));
+            } else if (path == "memory/regions.json") {
+                std::copy_n(reinterpret_cast<const char*>(buffer.data()), amount,
+                            memory_metadata.begin() + static_cast<std::ptrdiff_t>(memory_metadata_offset));
+                memory_metadata_offset += amount;
             }
             if (output_open) {
                 output.Stream().write(reinterpret_cast<const char*>(buffer.data()), static_cast<std::streamsize>(amount));
@@ -1288,6 +1304,9 @@ Result<ArchiveInfo> ProcessArchive(const fs::path& archive_path,
     const bool is_state = parsed_manifest.format == "sbxstate";
     const bool is_baseline = parsed_manifest.format == "sbxbase";
     if (is_state == is_baseline) return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::InvalidArchive, "manifestのformatが不正です"));
+    if (saw_memory && (is_baseline || !saw_memory_metadata || !IsValidTargetJson(memory_metadata))) {
+        return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::InvalidArchive, "memory/regions.jsonがない、JSONが不正、またはベースラインにメモリデータがあります"));
+    }
     info.kind = is_state ? ArchiveKind::State : ArchiveKind::Baseline;
     if (parsed_manifest.entries.size() + 1 != info.entries.size()) {
         return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::IntegrityError, "manifestのエントリ一覧件数が一致しません"));
@@ -1372,6 +1391,105 @@ Result<std::vector<Entry>> CollectEntries(const fs::path& source, const PackOpti
     return Result<std::vector<Entry>>::Success(std::move(entries));
 }
 
+Result<void> AppendMemorySnapshotEntries(std::vector<Entry>& entries, const PackOptions& options) {
+    if (options.memory_snapshot_directory.empty()) return Result<void>::Success();
+    if (options.kind != ArchiveKind::State) {
+        return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "メモリ取得データは.sbxstateにのみ格納できます"));
+    }
+    const fs::path supplied_root = fs::u8path(options.memory_snapshot_directory);
+    std::error_code ec;
+    if (!fs::exists(supplied_root, ec) || ec || !fs::is_directory(supplied_root, ec) || ec || HasReparsePoint(supplied_root)) {
+        return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "メモリ取得元はreparse pointでない既存ディレクトリが必要です", ec.value()));
+    }
+    const fs::path root = fs::canonical(supplied_root, ec);
+    if (ec) return Result<void>::Failure(MakeError(ErrorCode::IoError, "メモリ取得元を正規化できません: " + ec.message(), ec.value()));
+
+    std::set<PathKey, PathKeyLess> seen_paths;
+    for (const auto& existing : entries) {
+        PathKey key;
+        if (!MakeWindowsPathKey(existing.path, key) || !seen_paths.insert(std::move(key)).second) {
+            return Result<void>::Failure(MakeError(ErrorCode::UnsafePath, "既存エントリのパス衝突を検出しました: " + existing.path));
+        }
+    }
+    Entry memory_root;
+    memory_root.path = "memory";
+    memory_root.directory = true;
+    memory_root.digest = EmptyDigest();
+    PathKey root_key;
+    if (!MakeWindowsPathKey(memory_root.path, root_key) || !seen_paths.insert(std::move(root_key)).second) {
+        return Result<void>::Failure(MakeError(ErrorCode::UnsafePath, "memory/ルートを追加できません"));
+    }
+    entries.push_back(std::move(memory_root));
+
+    bool saw_regions_json = false;
+    std::uint64_t memory_bytes = 0;
+    fs::recursive_directory_iterator iterator(root, fs::directory_options::none, ec);
+    fs::recursive_directory_iterator end;
+    if (ec) return Result<void>::Failure(MakeError(ErrorCode::IoError, "メモリ取得元を列挙できません: " + ec.message(), ec.value()));
+    while (iterator != end) {
+        if (ec) return Result<void>::Failure(MakeError(ErrorCode::IoError, "メモリ取得元の走査に失敗しました: " + ec.message(), ec.value()));
+        const fs::path current = iterator->path();
+        if (HasReparsePoint(current)) {
+            if (iterator->is_directory(ec)) iterator.disable_recursion_pending();
+            return Result<void>::Failure(MakeError(ErrorCode::UnsafePath, "メモリ取得元にsymlink/reparse pointがあります: " + current.u8string()));
+        }
+        const fs::path relative = current.lexically_relative(root);
+        if (relative.empty()) return Result<void>::Failure(MakeError(ErrorCode::IoError, "メモリ取得元の相対パスを作れません"));
+        Entry entry;
+        entry.path = "memory/" + ToUtf8(relative);
+        entry.source = current;
+        if (!IsSafeRelativePath(entry.path, 32768)) {
+            return Result<void>::Failure(MakeError(ErrorCode::UnsafePath, "メモリ取得元のパスが不正です: " + entry.path));
+        }
+        PathKey key;
+        if (!MakeWindowsPathKey(entry.path, key) || !seen_paths.insert(std::move(key)).second) {
+            return Result<void>::Failure(MakeError(ErrorCode::UnsafePath, "メモリ取得元に重複またはWindows上で衝突するパスがあります: " + entry.path));
+        }
+        const auto status = iterator->symlink_status(ec);
+        if (ec) return Result<void>::Failure(MakeError(ErrorCode::IoError, "メモリ取得元の種別を確認できません: " + ec.message(), ec.value()));
+        if (fs::is_directory(status)) {
+            entry.directory = true;
+            entry.digest = EmptyDigest();
+        } else if (fs::is_regular_file(status)) {
+            entry.directory = false;
+            entry.size = fs::file_size(current, ec);
+            if (ec) return Result<void>::Failure(MakeError(ErrorCode::IoError, "メモリ取得ファイルのサイズを確認できません: " + ec.message(), ec.value()));
+            if (entry.size > options.max_total_bytes || memory_bytes > options.max_total_bytes - entry.size) {
+                return Result<void>::Failure(MakeError(ErrorCode::LimitExceeded, "メモリ取得データがアーカイブサイズ上限を超えます"));
+            }
+            memory_bytes += entry.size;
+            auto digest = HashFile(current, options.max_total_bytes);
+            if (!digest.ok) return Result<void>::Failure(digest.error);
+            entry.digest = digest.value;
+            if (entry.path == "memory/regions.json") {
+                if (entry.size > kDefaultMaxManifestBytes) {
+                    return Result<void>::Failure(MakeError(ErrorCode::LimitExceeded, "memory/regions.jsonがサイズ上限を超えます"));
+                }
+                std::ifstream metadata_file(current, std::ios::binary);
+                std::string metadata(static_cast<std::size_t>(entry.size), '\0');
+                if (!metadata_file || (!metadata.empty() && !metadata_file.read(metadata.data(), static_cast<std::streamsize>(metadata.size()))) ||
+                    !IsValidTargetJson(metadata)) {
+                    return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "memory/regions.jsonは有効なUTF-8 JSONオブジェクトである必要があります"));
+                }
+                saw_regions_json = true;
+            }
+        } else {
+            return Result<void>::Failure(MakeError(ErrorCode::UnsafePath, "通常ファイル/ディレクトリ以外のメモリ取得エントリを拒否しました: " + current.u8string()));
+        }
+        entries.push_back(std::move(entry));
+        if (entries.size() + 1 > options.max_entries) {
+            return Result<void>::Failure(MakeError(ErrorCode::LimitExceeded, "メモリ取得データでアーカイブエントリ数上限を超えます"));
+        }
+        iterator.increment(ec);
+        if (ec) return Result<void>::Failure(MakeError(ErrorCode::IoError, "メモリ取得元の走査に失敗しました: " + ec.message(), ec.value()));
+    }
+    if (!saw_regions_json) {
+        return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "メモリ取得元に有効なregions.jsonがありません"));
+    }
+    std::sort(entries.begin() + 1, entries.end(), [](const Entry& a, const Entry& b) { return a.path < b.path; });
+    return Result<void>::Success();
+}
+
 Result<void> WriteInlineEntry(ZstdWriter& writer, const Entry& entry) {
     if (!WriteRecordHeader(writer, 1, entry)) return Result<void>::Failure(MakeError(ErrorCode::CompressionError, "エントリヘッダーを書けません"));
     if (!entry.inline_data.empty() && !writer.Write(entry.inline_data.data(), entry.inline_data.size())) {
@@ -1436,6 +1554,8 @@ Result<void> PackDirectory(const std::string& source_directory,
     auto collected = CollectEntries(source, options);
     if (!collected.ok) return Result<void>::Failure(collected.error);
     auto entries = std::move(collected.value);
+    auto memory_entries = AppendMemorySnapshotEntries(entries, options);
+    if (!memory_entries.ok) return memory_entries;
     Entry target;
     target.path = "target.json";
     target.inline_data = options.target_json;

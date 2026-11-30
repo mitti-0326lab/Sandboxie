@@ -1,0 +1,161 @@
+#include "sbxstate/memory_snapshot.hpp"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+int failures = 0;
+
+void Check(bool condition, const char* name) {
+    if (condition) std::cout << "[PASS] " << name << '\n';
+    else { std::cerr << "[FAIL] " << name << '\n'; ++failures; }
+}
+
+std::string ReadText(const fs::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+}
+
+bool HasPrefixEntry(const fs::path& parent, const std::wstring& prefix) {
+    std::error_code ec;
+    for (fs::directory_iterator it(parent, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::wstring name = it->path().filename().wstring();
+        if (name.rfind(prefix, 0) == 0) return true;
+    }
+    return static_cast<bool>(ec);
+}
+
+} // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    if (argc != 2) {
+        std::wcerr << L"Usage: sbxstate_memory_tests <SbxStateTestT1.exe>\n";
+        return 2;
+    }
+
+    const fs::path root = fs::temp_directory_path() /
+        (L"sbxstate-memory-tests-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    std::error_code ec;
+    fs::create_directories(root, ec);
+    Check(!ec, "create temporary test directory");
+    if (ec) return 1;
+
+    std::wstring command = L"\"" + fs::path(argv[1]).wstring() + L"\" --memory-marker --exit-on-file exit.now";
+    std::vector<wchar_t> mutable_command(command.begin(), command.end());
+    mutable_command.push_back(L'\0');
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION child{};
+    const BOOL launched = CreateProcessW(argv[1], mutable_command.data(), nullptr, nullptr, FALSE,
+                                         CREATE_NO_WINDOW, nullptr, root.c_str(), &startup, &child);
+    Check(launched != FALSE, "launch T1 child process");
+    if (!launched) {
+        fs::remove_all(root, ec);
+        return 1;
+    }
+
+    Sleep(700);
+    HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION |
+                                     PROCESS_VM_READ | PROCESS_SUSPEND_RESUME,
+                                 FALSE, child.dwProcessId);
+    Check(process != nullptr, "open child with query/read/suspend rights");
+    if (process != nullptr) {
+        const fs::path snapshot_path = root / L"capture";
+        const auto capture = sbxstate::CaptureProcessMemorySnapshot(process, snapshot_path.u8string());
+        Check(capture.ok, capture.ok ? "capture private committed memory" : capture.error.message.c_str());
+        if (capture.ok) {
+            Check(capture.value.private_regions > 0, "capture reports private committed regions");
+            Check(capture.value.bytes_saved > 0, "capture writes readable memory bytes");
+            Check(!capture.value.restore_ready, "capture is explicitly not restore-ready");
+            Check(fs::exists(snapshot_path / L"regions.json"), "capture publishes regions.json");
+            Check(fs::exists(snapshot_path / L"regions" / L"region-000000.bin"), "capture publishes region data");
+            bool marker_found = false;
+            const std::string marker = "SBXSTATE_MEMORY_CAPTURE_TEST_MARKER_7F3A92C1";
+            std::error_code scan_error;
+            for (fs::recursive_directory_iterator it(snapshot_path / L"regions", scan_error), end;
+                 !scan_error && it != end; it.increment(scan_error)) {
+                if (!it->is_regular_file(scan_error) || scan_error) continue;
+                const std::string bytes = ReadText(it->path());
+                if (bytes.find(marker) != std::string::npos) { marker_found = true; break; }
+            }
+            Check(marker_found, "snapshot contains the T1 private-memory marker bytes");
+            const std::string metadata = ReadText(snapshot_path / L"regions.json");
+            Check(metadata.find("\"format\":\"sbxstate-memory-capture\"") != std::string::npos,
+                  "metadata identifies memory capture format");
+            Check(metadata.find("\"restore_ready\":false") != std::string::npos,
+                  "metadata forbids restore use");
+            Check(metadata.find("\"thread_contexts_saved\":false") != std::string::npos,
+                  "metadata records missing thread contexts");
+        }
+
+        sbxstate::MemorySnapshotOptions tiny_limit{};
+        tiny_limit.max_committed_private_bytes = 1;
+        const fs::path limited_path = root / L"limited-capture";
+        const auto limited = sbxstate::CaptureProcessMemorySnapshot(process, limited_path.u8string(), tiny_limit);
+        Check(!limited.ok && limited.error.code == sbxstate::ErrorCode::LimitExceeded,
+              "fail closed when committed-private size exceeds configured limit");
+        Check(!fs::exists(limited_path) && !HasPrefixEntry(root, L"limited-capture.sbxstate-tmp-"),
+              "remove staging output after size-limit failure");
+
+        const fs::path existing_path = root / L"existing-capture";
+        fs::create_directory(existing_path, ec);
+        Check(!ec, "create pre-existing destination fixture");
+        {
+            std::ofstream sentinel(existing_path / L"sentinel.txt", std::ios::binary);
+            sentinel << "preserve";
+        }
+        const auto refused = sbxstate::CaptureProcessMemorySnapshot(process, existing_path.u8string());
+        Check(!refused.ok && refused.error.code == sbxstate::ErrorCode::DestinationExists,
+              "refuse a pre-existing memory destination");
+        Check(ReadText(existing_path / L"sentinel.txt") == "preserve",
+              "preserve existing memory destination contents");
+        CloseHandle(process);
+    }
+
+    // Request a graceful exit only after all capture calls have had a chance to resume it.
+    {
+        std::ofstream stop_file(root / L"exit.now", std::ios::binary);
+        stop_file << "stop";
+        Check(static_cast<bool>(stop_file), "request normal child-process exit");
+    }
+    const DWORD wait = WaitForSingleObject(child.hProcess, 10000);
+    Check(wait == WAIT_OBJECT_0, "captured process resumes and exits normally");
+    if (wait != WAIT_OBJECT_0) {
+        TerminateProcess(child.hProcess, 1);
+        WaitForSingleObject(child.hProcess, 5000);
+    }
+    DWORD exit_code = 1;
+    if (GetExitCodeProcess(child.hProcess, &exit_code)) Check(exit_code == 0, "captured child exits with success");
+    CloseHandle(child.hThread);
+    CloseHandle(child.hProcess);
+
+    // The API must reject a snapshot directory that already exists without replacing it.
+    HANDLE self = GetCurrentProcess();
+    const auto self_capture = sbxstate::CaptureProcessMemorySnapshot(self, (root / L"self-capture").u8string());
+    Check(!self_capture.ok && self_capture.error.code == sbxstate::ErrorCode::InvalidArgument,
+          "reject capturing the agent itself");
+    Check(!fs::exists(root / L"self-capture"), "self-capture rejection creates no output");
+
+    fs::remove_all(root, ec);
+    if (failures == 0) std::cout << "All memory snapshot tests passed.\n";
+    return failures == 0 ? 0 : 1;
+}
+
+#else
+int main() { return 0; }
+#endif

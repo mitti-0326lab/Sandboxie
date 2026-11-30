@@ -228,6 +228,65 @@ int main() {
 #endif
     }
 
+    const fs::path memory_source = root / "memory-capture";
+    fs::create_directories(memory_source / "regions", ec);
+    Check(!ec, "create memory capture fixture");
+    Check(WriteText(memory_source / "regions.json",
+                    "{\"format\":\"sbxstate-memory-capture\",\"restore_ready\":false}"),
+          "write memory capture metadata");
+    Check(WriteText(memory_source / "regions" / "region-000000.bin", "captured-page-bytes"),
+          "write memory region fixture");
+    sbxstate::PackOptions memory_options = options;
+    memory_options.memory_snapshot_directory = memory_source.u8string();
+    const fs::path memory_archive = archives / "memory-roundtrip.sbxstate";
+    auto memory_pack = sbxstate::PackDirectory(source.u8string(), memory_archive.u8string(), memory_options);
+    Check(memory_pack.ok, memory_pack.ok ? "pack memory snapshot entries" : "pack memory snapshot entries: " + memory_pack.error.message);
+    auto memory_verify = memory_pack.ok ? sbxstate::VerifyArchive(memory_archive.u8string())
+                                        : sbxstate::Result<sbxstate::ArchiveInfo>::Failure(memory_pack.error);
+    Check(memory_verify.ok, memory_verify.ok ? "verify memory snapshot entries" : "verify memory snapshot entries: " + memory_verify.error.message);
+    if (memory_verify.ok) {
+        bool has_regions_json = false;
+        bool has_region_binary = false;
+        for (const auto& entry : memory_verify.value.entries) {
+            if (entry.path == "memory/regions.json") has_regions_json = true;
+            if (entry.path == "memory/regions/region-000000.bin") has_region_binary = true;
+        }
+        Check(has_regions_json && has_region_binary, ".sbxstate contains memory metadata and region bytes");
+    }
+    const fs::path memory_restored = root / "memory-restored";
+    auto memory_extract = memory_pack.ok ? sbxstate::ExtractArchive(memory_archive.u8string(), memory_restored.u8string())
+                                         : sbxstate::Result<void>::Failure(memory_pack.error);
+    Check(memory_extract.ok && ReadText(memory_restored / "memory" / "regions" / "region-000000.bin") == "captured-page-bytes",
+          "extract memory region bytes under top-level memory directory");
+
+    sbxstate::PackOptions malformed_memory_options = options;
+    const fs::path malformed_memory = root / "malformed-memory-capture";
+    fs::create_directories(malformed_memory, ec);
+    Check(WriteText(malformed_memory / "regions.json", "{\"format\":"), "write malformed memory metadata fixture");
+    malformed_memory_options.memory_snapshot_directory = malformed_memory.u8string();
+    const fs::path malformed_memory_archive = archives / "malformed-memory.sbxstate";
+    auto malformed_memory_pack = sbxstate::PackDirectory(source.u8string(), malformed_memory_archive.u8string(), malformed_memory_options);
+    Check(!malformed_memory_pack.ok && malformed_memory_pack.error.code == sbxstate::ErrorCode::InvalidArgument && !fs::exists(malformed_memory_archive),
+          "reject malformed memory snapshot metadata");
+    sbxstate::PackOptions baseline_with_memory;
+    baseline_with_memory.kind = sbxstate::ArchiveKind::Baseline;
+    baseline_with_memory.box_name = "TestBox";
+    baseline_with_memory.memory_snapshot_directory = memory_source.u8string();
+    const fs::path baseline_memory_archive = archives / "baseline-memory.sbxbase";
+    auto baseline_memory_pack = sbxstate::PackDirectory(source.u8string(), baseline_memory_archive.u8string(), baseline_with_memory);
+    Check(!baseline_memory_pack.ok && baseline_memory_pack.error.code == sbxstate::ErrorCode::InvalidArgument && !fs::exists(baseline_memory_archive),
+          "reject memory capture data in a baseline archive");
+    const fs::path missing_memory_metadata = root / "missing-memory-metadata";
+    fs::create_directories(missing_memory_metadata / "regions", ec);
+    Check(WriteText(missing_memory_metadata / "regions" / "region-000000.bin", "data-without-metadata"),
+          "write memory fixture without metadata");
+    sbxstate::PackOptions missing_memory_options = options;
+    missing_memory_options.memory_snapshot_directory = missing_memory_metadata.u8string();
+    const fs::path missing_memory_archive = archives / "missing-memory-metadata.sbxstate";
+    auto missing_memory_pack = sbxstate::PackDirectory(source.u8string(), missing_memory_archive.u8string(), missing_memory_options);
+    Check(!missing_memory_pack.ok && missing_memory_pack.error.code == sbxstate::ErrorCode::InvalidArgument && !fs::exists(missing_memory_archive),
+          "reject a memory snapshot without regions.json");
+
     sbxstate::PackOptions invalid_target_options = options;
     invalid_target_options.target_json = "{\"executable\":}";
     const fs::path invalid_target_pack_path = archives / "invalid-target-pack.sbxstate";

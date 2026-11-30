@@ -81,6 +81,9 @@ struct PackOptions {
     std::string os_build;
     std::string bitness;
     std::string target_json{"{\"executable\":\"\",\"arguments\":[],\"working_directory\":\"\",\"environment\":{}}"};
+    // Optional process-memory capture tree; stored under the archive's top-level memory/.
+    // This is capture data only and does not imply that the archive is restorable.
+    std::string memory_snapshot_directory;
     int compression_level{3};
     std::uint64_t max_total_bytes{1ULL << 40};
     std::uint32_t max_entries{1000000};

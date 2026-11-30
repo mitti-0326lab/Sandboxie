@@ -1,6 +1,8 @@
 #include "sbxstate/archive.hpp"
+#include "sbxstate/memory_snapshot.hpp"
 
 #include <chrono>
+#include <charconv>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -25,13 +27,15 @@ namespace {
 
 void PrintUsage() {
     std::cout <<
-        "SbxState - Tier A disk/registry archive utility\n"
+        "SbxState - Tier A disk archive and experimental memory capture utility\n"
         "Usage:\n"
-        "  SbxState pack <box-dir> <output.sbxstate|output.sbxbase> [--baseline] [--box-name NAME] [--app-name NAME] [--target-json FILE]\n"
+        "  SbxState pack <box-dir> <output.sbxstate|output.sbxbase> [--baseline] [--box-name NAME] [--app-name NAME] [--target-json FILE] [--memory-snapshot DIR]\n"
         "  SbxState verify <archive>\n"
-        "  SbxState extract <archive> <new-destination-dir>\n\n"
+        "  SbxState extract <archive> <new-destination-dir>\n"
+        "  SbxState capture-memory <pid> <new-snapshot-dir> --acknowledge-sensitive-data\n\n"
         "Extract refuses to replace an existing destination. It writes to a sibling staging directory,\n"
         "validates checksums, then atomically renames the complete result into place.\n";
+    std::cout << "Memory capture is experimental, contains sensitive process data, and is not restorable.\n";
 }
 
 fs::path LogPath() {
@@ -82,11 +86,12 @@ int Pack(const std::vector<std::string>& args) {
     for (std::size_t i = 4; i < args.size(); ++i) {
         const std::string& arg = args[i];
         if (arg == "--baseline") options.kind = sbxstate::ArchiveKind::Baseline;
-        else if ((arg == "--box-name" || arg == "--app-name" || arg == "--target-json") && i + 1 < args.size()) {
+        else if ((arg == "--box-name" || arg == "--app-name" || arg == "--target-json" || arg == "--memory-snapshot") && i + 1 < args.size()) {
             const std::string& value = args[++i];
             if (arg == "--box-name") options.box_name = value;
             else if (arg == "--app-name") options.app_name = value;
-            else target_file = value;
+            else if (arg == "--target-json") target_file = value;
+            else options.memory_snapshot_directory = value;
         } else {
             std::cerr << "Unknown or incomplete option: " << arg << '\n';
             PrintUsage();
@@ -127,6 +132,86 @@ int Extract(const std::vector<std::string>& args) {
     return 0;
 }
 
+#ifdef _WIN32
+bool IsSameUserAndSession(HANDLE process) {
+    HANDLE current_token = nullptr;
+    HANDLE target_token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &current_token) ||
+        !OpenProcessToken(process, TOKEN_QUERY, &target_token)) {
+        if (current_token != nullptr) CloseHandle(current_token);
+        if (target_token != nullptr) CloseHandle(target_token);
+        return false;
+    }
+    DWORD current_size = 0;
+    DWORD target_size = 0;
+    (void)GetTokenInformation(current_token, TokenUser, nullptr, 0, &current_size);
+    (void)GetTokenInformation(target_token, TokenUser, nullptr, 0, &target_size);
+    std::vector<std::uint8_t> current_buffer(current_size);
+    std::vector<std::uint8_t> target_buffer(target_size);
+    const bool tokens_read = current_size != 0 && target_size != 0 &&
+        GetTokenInformation(current_token, TokenUser, current_buffer.data(), current_size, &current_size) &&
+        GetTokenInformation(target_token, TokenUser, target_buffer.data(), target_size, &target_size);
+    bool same_user = false;
+    if (tokens_read) {
+        const auto* current_user = reinterpret_cast<const TOKEN_USER*>(current_buffer.data());
+        const auto* target_user = reinterpret_cast<const TOKEN_USER*>(target_buffer.data());
+        same_user = EqualSid(current_user->User.Sid, target_user->User.Sid) != FALSE;
+    }
+    CloseHandle(current_token);
+    CloseHandle(target_token);
+
+    DWORD current_session = 0;
+    DWORD target_session = 0;
+    const DWORD target_pid = GetProcessId(process);
+    return same_user && target_pid != 0 &&
+        ProcessIdToSessionId(GetCurrentProcessId(), &current_session) &&
+        ProcessIdToSessionId(target_pid, &target_session) && current_session == target_session;
+}
+
+int CaptureMemory(const std::vector<std::string>& args) {
+    if (args.size() != 5 || args[4] != "--acknowledge-sensitive-data") { PrintUsage(); return 2; }
+    std::uint32_t process_id = 0;
+    const char* begin = args[2].data();
+    const char* end = begin + args[2].size();
+    const auto parsed = std::from_chars(begin, end, process_id, 10);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || process_id == 0) {
+        std::cerr << "Invalid process ID.\n";
+        return 2;
+    }
+    constexpr DWORD access = PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION |
+                             PROCESS_VM_READ | PROCESS_SUSPEND_RESUME;
+    HANDLE process = OpenProcess(access, FALSE, process_id);
+    if (process == nullptr) {
+        std::cerr << "Cannot open process with required read/suspend rights (Win32=" << GetLastError() << ").\n";
+        return 1;
+    }
+    if (!IsSameUserAndSession(process)) {
+        CloseHandle(process);
+        std::cerr << "Memory capture is restricted to a process owned by the current user in the current session.\n";
+        return 1;
+    }
+    Log("memory capture started pid=" + std::to_string(process_id));
+    const auto result = sbxstate::CaptureProcessMemorySnapshot(process, args[3]);
+    CloseHandle(process);
+    if (!result.ok) { PrintError(result.error); return 1; }
+    std::cout << "Memory data captured under: " << args[3]
+              << " (regions=" << result.value.private_regions
+              << ", bytes=" << result.value.bytes_saved
+              << ", skipped=" << result.value.bytes_skipped
+              << ", complete=" << (result.value.capture_complete ? "yes" : "no")
+              << ", restore-ready=no)\n";
+    Log("memory capture completed pid=" + std::to_string(process_id) +
+        " regions=" + std::to_string(result.value.private_regions) +
+        " complete=" + (result.value.capture_complete ? "true" : "false"));
+    return 0;
+}
+#else
+int CaptureMemory(const std::vector<std::string>&) {
+    std::cerr << "Memory capture is available only on Windows.\n";
+    return 2;
+}
+#endif
+
 int Run(const std::vector<std::string>& args) {
     if (args.size() < 2) { PrintUsage(); return 2; }
     const std::string& command = args[1];
@@ -134,6 +219,7 @@ int Run(const std::vector<std::string>& args) {
     if (command == "pack") return Pack(args);
     if (command == "verify") return Verify(args);
     if (command == "extract") return Extract(args);
+    if (command == "capture-memory") return CaptureMemory(args);
     std::cerr << "Unknown command: " << command << '\n';
     PrintUsage();
     return 2;
