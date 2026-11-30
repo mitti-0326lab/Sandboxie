@@ -13,6 +13,11 @@
 #include <utility>
 #include <vector>
 
+extern "C" {
+__declspec(dllexport) volatile char g_sbxstate_image_marker[] =
+    "SBXSTATE_IMAGE_CAPTURE_TEST_MARKER_5C8D14E2";
+}
+
 namespace {
 
 struct ProcessBasicInfoCompat {

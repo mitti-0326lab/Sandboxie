@@ -195,13 +195,17 @@ int CaptureMemory(const std::vector<std::string>& args) {
     CloseHandle(process);
     if (!result.ok) { PrintError(result.error); return 1; }
     std::cout << "Memory data captured under: " << args[3]
-              << " (regions=" << result.value.private_regions
+              << " (payload-regions=" << result.value.payload_regions
+              << ", private-regions=" << result.value.private_regions
+              << ", writable-image-regions=" << result.value.writable_image_regions
               << ", bytes=" << result.value.bytes_saved
               << ", skipped=" << result.value.bytes_skipped
               << ", complete=" << (result.value.capture_complete ? "yes" : "no")
               << ", restore-ready=no)\n";
     Log("memory capture completed pid=" + std::to_string(process_id) +
-        " regions=" + std::to_string(result.value.private_regions) +
+        " payload-regions=" + std::to_string(result.value.payload_regions) +
+        " private-regions=" + std::to_string(result.value.private_regions) +
+        " writable-image-regions=" + std::to_string(result.value.writable_image_regions) +
         " complete=" + (result.value.capture_complete ? "true" : "false"));
     return 0;
 }

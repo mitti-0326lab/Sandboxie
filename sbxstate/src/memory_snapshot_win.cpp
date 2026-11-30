@@ -110,9 +110,23 @@ const char* MemoryTypeName(DWORD type) {
     return "MEM_UNKNOWN";
 }
 
-const char* CapturePolicyName(DWORD state, DWORD type) {
+bool IsWritableImageProtection(DWORD protect) {
+    switch (protect & 0xffU) {
+    case PAGE_READWRITE:
+    case PAGE_WRITECOPY:
+    case PAGE_EXECUTE_READWRITE:
+    case PAGE_EXECUTE_WRITECOPY:
+        return true;
+    default:
+        return false;
+    }
+}
+
+const char* CapturePolicyName(DWORD state, DWORD type, DWORD protect) {
     if (state == MEM_COMMIT && type == MEM_PRIVATE) return "capture_committed_private_bytes";
     if (state == MEM_RESERVE && type == MEM_PRIVATE) return "record_private_reservation_only";
+    if (state == MEM_COMMIT && type == MEM_IMAGE && IsWritableImageProtection(protect))
+        return "capture_writable_image_bytes";
     if (type == MEM_IMAGE) return "record_image_layout_only";
     if (type == MEM_MAPPED) return "record_mapped_layout_only";
     return "record_metadata_only";
@@ -538,11 +552,11 @@ std::string BuildMetadata(const MemorySnapshotSummary& summary,
     std::ostringstream out;
     out << "{\n"
         << "  \"format\":\"sbxstate-memory-capture\",\n"
-        << "  \"format_version\":2,\n"
+        << "  \"format_version\":3,\n"
         << "  \"captured_utc\":\"" << UtcNow() << "\",\n"
         << "  \"process_id\":" << summary.process_id << ",\n"
         << "  \"architecture\":\"" << summary.architecture << "\",\n"
-        << "  \"capture_scope\":\"committed MEM_PRIVATE bytes; metadata-only classification for MEM_PRIVATE reserve, MEM_IMAGE, and MEM_MAPPED; MEM_IMAGE records include module path and PE layout metadata\",\n"
+        << "  \"capture_scope\":\"committed MEM_PRIVATE bytes and writable committed MEM_IMAGE bytes; metadata-only classification for MEM_PRIVATE reserve, read-only MEM_IMAGE, and MEM_MAPPED; MEM_IMAGE records include module path and PE layout metadata\",\n"
         << "  \"capture_complete\":" << (summary.capture_complete ? "true" : "false") << ",\n"
         << "  \"restore_ready\":false,\n"
         << "  \"thread_contexts_saved\":false,\n"
@@ -550,8 +564,12 @@ std::string BuildMetadata(const MemorySnapshotSummary& summary,
         << "  \"modules_saved\":false,\n"
         << "  \"summary\":{\"regions_scanned\":" << summary.regions_scanned
         << ",\"regions_recorded\":" << regions.size()
+        << ",\"payload_regions\":" << summary.payload_regions
         << ",\"private_regions\":" << summary.private_regions
+        << ",\"writable_image_regions\":" << summary.writable_image_regions
+        << ",\"captured_region_bytes\":" << summary.captured_region_bytes
         << ",\"private_committed_bytes\":" << summary.private_committed_bytes
+        << ",\"writable_image_bytes\":" << summary.writable_image_bytes
         << ",\"bytes_saved\":" << summary.bytes_saved
         << ",\"bytes_skipped\":" << summary.bytes_skipped
         << ",\"system_bytes_excluded\":" << summary.system_bytes_excluded << "},\n"
@@ -612,7 +630,7 @@ Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
     if (process == nullptr || process == INVALID_HANDLE_VALUE || destination_directory.empty()) {
         return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::InvalidArgument, "processと新規保存先を指定してください"));
     }
-    if (options.max_committed_private_bytes == 0 || options.max_regions == 0 ||
+    if (options.max_captured_bytes == 0 || options.max_regions == 0 ||
         options.max_regions_scanned == 0) {
         return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::InvalidArgument, "メモリ取得上限が不正です"));
     }
@@ -734,18 +752,21 @@ Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
         const bool supported_type = info.Type == MEM_PRIVATE || info.Type == MEM_IMAGE || info.Type == MEM_MAPPED;
         if (info.State != MEM_FREE && supported_type) {
             const bool capture_private = info.State == MEM_COMMIT && info.Type == MEM_PRIVATE;
+            const bool capture_writable_image = info.State == MEM_COMMIT && info.Type == MEM_IMAGE &&
+                IsWritableImageProtection(info.Protect);
+            const bool capture_payload = capture_private || capture_writable_image;
             if (regions.size() >= options.max_regions) {
                 const std::string resume_error = resume_with_error();
                 fs::remove_all(staging, ec);
                 return Result<MemorySnapshotSummary>::Failure(MakeError(
                     ErrorCode::LimitExceeded, "記録するメモリ領域数が設定上限を超えました。保存は破棄しました" + resume_error));
             }
-            if (capture_private && (info.RegionSize > options.max_committed_private_bytes ||
-                summary.private_committed_bytes > options.max_committed_private_bytes - info.RegionSize)) {
+            if (capture_payload && (info.RegionSize > options.max_captured_bytes ||
+                summary.captured_region_bytes > options.max_captured_bytes - info.RegionSize)) {
                 const std::string resume_error = resume_with_error();
                 fs::remove_all(staging, ec);
                 return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::LimitExceeded,
-                    "コミット済みMEM_PRIVATEが設定上限を超えました。保存は破棄しました" + resume_error));
+                    "保存対象メモリの合計が設定上限を超えました。保存は破棄しました" + resume_error));
             }
             RegionRecord record{};
             record.base = base;
@@ -755,7 +776,7 @@ Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
             record.type = info.Type;
             record.protect = info.Protect;
             record.allocation_protect = info.AllocationProtect;
-            record.capture_policy = CapturePolicyName(info.State, info.Type);
+            record.capture_policy = CapturePolicyName(info.State, info.Type, info.Protect);
             if (info.Type == MEM_IMAGE) {
                 const auto image = std::lower_bound(image_layouts.begin(), image_layouts.end(),
                     record.allocation_base, [](const ImageLayout& candidate, ULONG_PTR image_base) {
@@ -773,9 +794,9 @@ Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
                 record.image_timestamp = image->timestamp;
                 record.size_of_image = image->size_of_image;
             }
-            if (capture_private) {
+            if (capture_payload) {
                 std::ostringstream filename;
-                filename << "regions/region-" << std::setfill('0') << std::setw(6) << summary.private_regions << ".bin";
+                filename << "regions/region-" << std::setfill('0') << std::setw(6) << summary.payload_regions << ".bin";
                 record.file = filename.str();
                 std::ofstream data(staging / fs::u8path(record.file), std::ios::binary | std::ios::trunc);
                 if (!data) {
@@ -837,8 +858,16 @@ Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
                     fs::remove_all(staging, ec);
                     return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError, "メモリ領域ファイルをcloseできません" + resume_error));
                 }
-                ++summary.private_regions;
-                summary.private_committed_bytes += info.RegionSize;
+                ++summary.payload_regions;
+                summary.captured_region_bytes += info.RegionSize;
+                if (capture_private) {
+                    ++summary.private_regions;
+                    summary.private_committed_bytes += info.RegionSize;
+                }
+                if (capture_writable_image) {
+                    ++summary.writable_image_regions;
+                    summary.writable_image_bytes += info.RegionSize;
+                }
             }
             regions.push_back(std::move(record));
         }

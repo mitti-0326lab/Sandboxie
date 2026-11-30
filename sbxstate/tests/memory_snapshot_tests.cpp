@@ -108,28 +108,34 @@ int wmain(int argc, wchar_t** argv) {
             Check(!fs::exists(snapshot_path), "WoW64 refusal creates no memory snapshot");
         } else {
             const auto capture = sbxstate::CaptureProcessMemorySnapshot(process, snapshot_path.u8string());
-            Check(capture.ok, capture.ok ? "capture private committed memory" : capture.error.message.c_str());
+            Check(capture.ok, capture.ok ? "capture private memory and writable image pages" : capture.error.message.c_str());
             if (capture.ok) {
                 Check(capture.value.private_regions > 0, "capture reports private committed regions");
+                Check(capture.value.writable_image_regions > 0 && capture.value.writable_image_bytes > 0,
+                      "capture reports writable image payload regions");
                 Check(capture.value.bytes_saved > 0, "capture writes readable memory bytes");
                 Check(!capture.value.restore_ready, "capture is explicitly not restore-ready");
                 Check(fs::exists(snapshot_path / L"regions.json"), "capture publishes regions.json");
                 Check(fs::exists(snapshot_path / L"regions" / L"region-000000.bin"), "capture publishes region data");
                 bool marker_found = false;
+                bool image_marker_found = false;
                 const std::string marker = "SBXSTATE_MEMORY_CAPTURE_TEST_MARKER_7F3A92C1";
+                const std::string image_marker = "SBXSTATE_IMAGE_CAPTURE_TEST_MARKER_5C8D14E2";
                 std::error_code scan_error;
                 for (fs::recursive_directory_iterator it(snapshot_path / L"regions", scan_error), end;
                      !scan_error && it != end; it.increment(scan_error)) {
                     if (!it->is_regular_file(scan_error) || scan_error) continue;
                     const std::string bytes = ReadText(it->path());
-                    if (bytes.find(marker) != std::string::npos) { marker_found = true; break; }
+                    if (bytes.find(marker) != std::string::npos) marker_found = true;
+                    if (bytes.find(image_marker) != std::string::npos) image_marker_found = true;
                 }
                 Check(marker_found, "snapshot contains the T1 private-memory marker bytes");
+                Check(image_marker_found, "snapshot contains the T1 writable image-data marker bytes");
                 const std::string metadata = ReadText(snapshot_path / L"regions.json");
                 Check(metadata.find("\"format\":\"sbxstate-memory-capture\"") != std::string::npos,
                       "metadata identifies memory capture format");
-                Check(metadata.find("\"format_version\":2") != std::string::npos,
-                      "metadata uses the image-layout capture schema version");
+                Check(metadata.find("\"format_version\":3") != std::string::npos,
+                      "metadata uses the writable-image capture schema version");
                 Check(metadata.find("\"restore_ready\":false") != std::string::npos,
                       "metadata forbids restore use");
                 Check(metadata.find("\"thread_contexts_saved\":false") != std::string::npos,
@@ -139,6 +145,8 @@ int wmain(int argc, wchar_t** argv) {
                 Check(metadata.find("\"type\":\"MEM_IMAGE\"") != std::string::npos &&
                           metadata.find("\"capture_policy\":\"record_image_layout_only\"") != std::string::npos,
                       "metadata records image regions without claiming their bytes were captured");
+                Check(metadata.find("\"capture_policy\":\"capture_writable_image_bytes\"") != std::string::npos,
+                      "metadata identifies writable image regions whose bytes were captured");
                 const auto image_path = metadata.find("\"image_path\":\"");
                 Check(image_path != std::string::npos &&
                           metadata.find("SbxStateTestT1.exe", image_path) != std::string::npos,
@@ -197,23 +205,25 @@ int wmain(int argc, wchar_t** argv) {
                         Check(extracted_metadata.find("\"restore_ready\":false") != std::string::npos,
                               "archived memory metadata remains explicitly non-restorable");
                         bool archived_marker_found = false;
+                        bool archived_image_marker_found = false;
                         std::error_code scan_error;
                         for (fs::recursive_directory_iterator it(extracted_memory / L"regions", scan_error), end;
                              !scan_error && it != end; it.increment(scan_error)) {
                             if (!it->is_regular_file(scan_error) || scan_error) continue;
-                            if (ReadText(it->path()).find(marker) != std::string::npos) {
-                                archived_marker_found = true;
-                                break;
-                            }
+                            const std::string bytes = ReadText(it->path());
+                            if (bytes.find(marker) != std::string::npos) archived_marker_found = true;
+                            if (bytes.find(image_marker) != std::string::npos) archived_image_marker_found = true;
                         }
                         Check(archived_marker_found,
                               ".sbxstate preserves captured process-memory marker through extract");
+                        Check(archived_image_marker_found,
+                              ".sbxstate preserves writable image-memory marker through extract");
                     }
                 }
             }
 
             sbxstate::MemorySnapshotOptions tiny_limit{};
-            tiny_limit.max_committed_private_bytes = 1;
+            tiny_limit.max_captured_bytes = 1;
             const fs::path limited_path = root / L"limited-capture";
             const auto limited = sbxstate::CaptureProcessMemorySnapshot(process, limited_path.u8string(), tiny_limit);
             Check(!limited.ok && limited.error.code == sbxstate::ErrorCode::LimitExceeded,
