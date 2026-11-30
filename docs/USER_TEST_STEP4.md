@@ -126,7 +126,7 @@ ctest --test-dir build/sbxstate-x64 -C Release --output-on-failure
 - 停止・Hiveアンロード確認フラグは呼び出し元の申告です。Sandboxieサービスへの照会や、実際のハイブ解放を待つ処理はありません。
 - Registry Onlyは選んだファイルだけを兄弟バックアップへ移動し、baseline巻き戻しは`box/`だけを適用します。いずれも既存世代を自動削除せず、失敗時は可能な範囲でロールバックします。
 - 設定からの`FileRootPath`取得、SandMan UI、実ボックスの操作、危険操作確認UI、プロセス停止・Hive unloadの実測は未実装です。実ボックスに対するFreeze/Restore/Resetとして扱わないでください。
-- CTestはダミーディレクトリで往復・上限・上書き拒否・Linux symlink拒否を検証します。Windows CI [run 46461428431](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46461428431)はRegistry Onlyの退避・世代上限・復旧をx86/x64で検証しました。Baseline機能を含むWindows CIはまだ実行していません。Windows実機のSandboxieボックス、Hive unload、ACL・ロック状態、SandManとの統合試験も未実施です。
+- CTestはダミーディレクトリで往復・上限・上書き拒否・Linux symlink拒否を検証します。Windows CI [run 46461428431](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46461428431)はRegistry Onlyの退避・世代上限・復旧を、最新[run 46467054464](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46467054464)はbaseline名・メモ・世代上限・巻き戻し・直前backup保持をx86/x64のダミーフォルダーで検証しました。Windows実機のSandboxieボックス、Hive unload、ACL・ロック状態、SandManとの統合試験は未実施です。
 - どの試験でも終了後に結果を確認してから、使い捨て親フォルダーだけを削除します。
 
 ## 報告テンプレート
