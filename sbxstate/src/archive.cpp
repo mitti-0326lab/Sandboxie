@@ -18,6 +18,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <ostream>
 #include <random>
 #include <set>
@@ -51,6 +52,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/file.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #ifdef __linux__
@@ -427,6 +429,8 @@ std::string FormatManifest(const PackOptions& options, const std::vector<Entry>&
     out << "{\"format\":\"" << format << "\",\"format_version\":" << kFormatVersion
         << ",\"created_utc\":\"" << UtcNow() << "\",\"box_name\":\"" << JsonEscape(options.box_name)
         << "\",\"app_name\":\"" << JsonEscape(options.app_name)
+        << "\",\"baseline_name\":\"" << JsonEscape(options.baseline_name)
+        << "\",\"baseline_memo\":\"" << JsonEscape(options.baseline_memo)
         << "\",\"sandboxie_version\":\"" << JsonEscape(options.sandboxie_version)
         << "\",\"boot_id\":\"" << JsonEscape(options.boot_id)
         << "\",\"os_build\":\"" << JsonEscape(options.os_build)
@@ -634,6 +638,101 @@ std::string RandomSuffix() {
     out << ".sbxstate-tmp-" << std::hex << generator();
     return out.str();
 }
+
+std::string RandomToken() {
+    constexpr std::string_view marker = ".sbxstate-tmp-";
+    const std::string suffix = RandomSuffix();
+    return suffix.size() >= marker.size() ? suffix.substr(marker.size()) : suffix;
+}
+
+class BaselineStoreLock {
+public:
+    BaselineStoreLock() = default;
+    BaselineStoreLock(const BaselineStoreLock&) = delete;
+    BaselineStoreLock& operator=(const BaselineStoreLock&) = delete;
+    ~BaselineStoreLock() { Release(); }
+
+    bool Acquire(const fs::path& lock_path, std::error_code& ec) {
+        ec.clear();
+#ifdef _WIN32
+        handle_ = CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                              FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE) {
+            ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+            return false;
+        }
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(handle_, &info)) {
+            ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+            Release();
+            return false;
+        }
+        if ((info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+            ec = std::make_error_code(std::errc::invalid_argument);
+            Release();
+            return false;
+        }
+        if (!LockFileEx(handle_, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0,
+                        MAXDWORD, MAXDWORD, &overlapped_)) {
+            ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+            Release();
+            return false;
+        }
+        locked_ = true;
+#else
+        fd_ = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd_ < 0) {
+            ec = std::error_code(errno, std::generic_category());
+            return false;
+        }
+        struct stat info{};
+        if (::fstat(fd_, &info) != 0) {
+            ec = std::error_code(errno, std::generic_category());
+            Release();
+            return false;
+        }
+        if (!S_ISREG(info.st_mode)) {
+            ec = std::make_error_code(std::errc::invalid_argument);
+            Release();
+            return false;
+        }
+        if (::flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+            ec = std::error_code(errno, std::generic_category());
+            Release();
+            return false;
+        }
+        locked_ = true;
+#endif
+        return true;
+    }
+
+private:
+    void Release() noexcept {
+#ifdef _WIN32
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            if (locked_) UnlockFileEx(handle_, 0, MAXDWORD, MAXDWORD, &overlapped_);
+            CloseHandle(handle_);
+            handle_ = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (fd_ >= 0) {
+            if (locked_) ::flock(fd_, LOCK_UN);
+            ::close(fd_);
+            fd_ = -1;
+        }
+#endif
+        locked_ = false;
+    }
+
+#ifdef _WIN32
+    HANDLE handle_{INVALID_HANDLE_VALUE};
+    OVERLAPPED overlapped_{};
+#else
+    int fd_{-1};
+#endif
+    bool locked_{false};
+};
 
 class ExclusiveFileBuffer final : public std::streambuf {
 public:
@@ -920,6 +1019,52 @@ std::string LowerAscii(std::string value) {
     return value;
 }
 
+#ifdef _WIN32
+Result<fs::path> CanonicalizeWindowsDirectoryPath(const fs::path& path, const std::string& label) {
+    HANDLE handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        return Result<fs::path>::Failure(MakeError(ErrorCode::IoError, label + "をhandleから正規化できません", error));
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(handle, &info)) {
+        const DWORD error = GetLastError();
+        CloseHandle(handle);
+        return Result<fs::path>::Failure(MakeError(ErrorCode::IoError, label + "のhandle情報を取得できません", error));
+    }
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        CloseHandle(handle);
+        return Result<fs::path>::Failure(MakeError(ErrorCode::UnsafePath, label + "は通常のディレクトリではありません"));
+    }
+    constexpr DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+    const DWORD required = GetFinalPathNameByHandleW(handle, nullptr, 0, flags);
+    if (required == 0) {
+        const DWORD error = GetLastError();
+        CloseHandle(handle);
+        return Result<fs::path>::Failure(MakeError(ErrorCode::IoError, label + "の最終パスを取得できません", error));
+    }
+    std::wstring final_path(static_cast<std::size_t>(required), L'\0');
+    const DWORD written = GetFinalPathNameByHandleW(handle, final_path.data(), required, flags);
+    const DWORD final_error = written == 0 ? GetLastError() : ERROR_SUCCESS;
+    CloseHandle(handle);
+    if (written == 0 || written >= required) {
+        return Result<fs::path>::Failure(MakeError(ErrorCode::IoError, label + "の最終パスを読み取れません", final_error));
+    }
+    final_path.resize(static_cast<std::size_t>(written));
+    const std::wstring unc_prefix = L"\\\\?\\UNC\\";
+    if (final_path.rfind(unc_prefix, 0) == 0 && final_path.size() < MAX_PATH) {
+        final_path = L"\\\\" + final_path.substr(unc_prefix.size());
+    } else if (final_path.rfind(L"\\\\?\\", 0) == 0 && final_path.size() >= 6 &&
+               final_path[5] == L':' && final_path.size() < MAX_PATH) {
+        final_path.erase(0, 4);
+    }
+    return Result<fs::path>::Success(fs::path(final_path).lexically_normal());
+}
+#endif
+
 Result<fs::path> ValidateExistingDirectoryPath(const std::string& supplied, const std::string& label) {
     if (supplied.empty()) {
         return Result<fs::path>::Failure(MakeError(ErrorCode::InvalidArgument, label + "を指定してください"));
@@ -947,6 +1092,11 @@ Result<fs::path> ValidateExistingDirectoryPath(const std::string& supplied, cons
             return Result<fs::path>::Failure(MakeError(ErrorCode::InvalidArgument, label + "の各パス要素は通常のディレクトリである必要があります: " + current.u8string()));
         }
     }
+#ifdef _WIN32
+    auto canonical = CanonicalizeWindowsDirectoryPath(path, label);
+    if (!canonical.ok) return canonical;
+    path = std::move(canonical.value);
+#endif
     return Result<fs::path>::Success(std::move(path));
 }
 
@@ -1081,6 +1231,133 @@ Result<void> CheckRegistryBackupGenerationLimit(const fs::path& box_directory,
     return Result<void>::Success();
 }
 
+Result<void> CheckTierABackupGenerationLimit(const fs::path& box_directory,
+                                             std::uint32_t max_generations) {
+    if (max_generations == 0) {
+        return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "直前バックアップ世代上限は1以上にしてください"));
+    }
+    const std::string prefix = LowerAscii(box_directory.filename().u8string() + ".sbxbak");
+    std::uint32_t count = 0;
+    std::error_code ec;
+    fs::directory_iterator iterator(box_directory.parent_path(), ec);
+    const fs::directory_iterator end;
+    if (ec) return Result<void>::Failure(MakeError(ErrorCode::IoError, "直前バックアップ世代を列挙できません: " + ec.message(), ec.value()));
+    for (; iterator != end; iterator.increment(ec)) {
+        if (ec) return Result<void>::Failure(MakeError(ErrorCode::IoError, "直前バックアップ世代の列挙中に失敗しました: " + ec.message(), ec.value()));
+        const fs::path entry = iterator->path();
+        if (LowerAscii(entry.filename().u8string()).rfind(prefix, 0) != 0) continue;
+        if (HasReparsePoint(entry)) {
+            return Result<void>::Failure(MakeError(ErrorCode::UnsafePath, "既存の直前バックアップ候補がsymlink/reparse pointです: " + entry.u8string()));
+        }
+        std::error_code status_ec;
+        const auto status = fs::symlink_status(entry, status_ec);
+        if (status_ec || !fs::is_directory(status)) {
+            return Result<void>::Failure(MakeError(ErrorCode::UnsafePath, "既存の直前バックアップ候補が通常のディレクトリではありません: " + entry.u8string(), status_ec.value()));
+        }
+        if (count == std::numeric_limits<std::uint32_t>::max()) {
+            return Result<void>::Failure(MakeError(ErrorCode::LimitExceeded, "直前バックアップ世代数が上限を超えています"));
+        }
+        ++count;
+    }
+    if (ec) return Result<void>::Failure(MakeError(ErrorCode::IoError, "直前バックアップ世代の列挙中に失敗しました: " + ec.message(), ec.value()));
+    if (count >= max_generations) {
+        return Result<void>::Failure(MakeError(ErrorCode::LimitExceeded, "直前バックアップ世代上限に達しました。既存世代は自動削除しません"));
+    }
+    return Result<void>::Success();
+}
+
+std::string BaselineIdentityKey(const fs::path& box_directory) {
+    const fs::path normalized = box_directory.lexically_normal();
+#ifdef _WIN32
+    const std::wstring path = normalized.native();
+    if (path.empty() || path.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) return {};
+    const int path_length = static_cast<int>(path.size());
+    const int folded_length = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE,
+                                             path.data(), path_length, nullptr, 0, nullptr, nullptr, 0);
+    if (folded_length <= 0) return {};
+    std::wstring folded(static_cast<std::size_t>(folded_length), L'\0');
+    if (LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, path.data(), path_length,
+                      folded.data(), folded_length, nullptr, nullptr, 0) != folded_length) return {};
+    const int utf8_length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, folded.data(), folded_length,
+                                                 nullptr, 0, nullptr, nullptr);
+    if (utf8_length <= 0) return {};
+    std::string identity(static_cast<std::size_t>(utf8_length), '\0');
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, folded.data(), folded_length,
+                            identity.data(), utf8_length, nullptr, nullptr) != utf8_length) return {};
+    return identity;
+#else
+    return normalized.generic_u8string();
+#endif
+}
+
+std::string BaselineGenerationPrefix(const fs::path& box_directory) {
+    const std::string identity = BaselineIdentityKey(box_directory);
+    if (identity.empty()) return {};
+    auto digest = HashBytes(reinterpret_cast<const std::uint8_t*>(identity.data()), identity.size());
+    return digest.ok ? "box-" + Hex(digest.value) + ".baseline-" : std::string{};
+}
+
+Result<void> CheckBaselineGenerationLimit(const fs::path& box_directory,
+                                          const fs::path& store_directory,
+                                          std::uint32_t max_generations) {
+    if (max_generations == 0) {
+        return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "ベースライン世代上限は1以上にしてください"));
+    }
+    const std::string prefix = LowerAscii(BaselineGenerationPrefix(box_directory));
+    if (prefix.empty()) return Result<void>::Failure(MakeError(ErrorCode::IntegrityError, "ボックスパスの識別子を作成できません"));
+    std::uint32_t count = 0;
+    std::error_code ec;
+    fs::directory_iterator iterator(store_directory, ec);
+    const fs::directory_iterator end;
+    if (ec) return Result<void>::Failure(MakeError(ErrorCode::IoError, "ベースライン世代を列挙できません: " + ec.message(), ec.value()));
+    for (; iterator != end; iterator.increment(ec)) {
+        if (ec) return Result<void>::Failure(MakeError(ErrorCode::IoError, "ベースライン世代の列挙中に失敗しました: " + ec.message(), ec.value()));
+        const fs::path entry = iterator->path();
+        const std::string name = LowerAscii(entry.filename().u8string());
+        if (name.rfind(prefix, 0) != 0 || LowerAscii(entry.extension().u8string()) != ".sbxbase") continue;
+        if (HasReparsePoint(entry)) {
+            return Result<void>::Failure(MakeError(ErrorCode::UnsafePath, "既存のベースライン候補がsymlink/reparse pointです: " + entry.u8string()));
+        }
+        std::error_code status_ec;
+        const auto status = fs::symlink_status(entry, status_ec);
+        if (status_ec || !fs::is_regular_file(status)) {
+            return Result<void>::Failure(MakeError(ErrorCode::UnsafePath, "既存のベースライン候補が通常ファイルではありません: " + entry.u8string(), status_ec.value()));
+        }
+        if (count == std::numeric_limits<std::uint32_t>::max()) {
+            return Result<void>::Failure(MakeError(ErrorCode::LimitExceeded, "ベースライン世代数が上限を超えています"));
+        }
+        ++count;
+    }
+    if (ec) return Result<void>::Failure(MakeError(ErrorCode::IoError, "ベースライン世代の列挙中に失敗しました: " + ec.message(), ec.value()));
+    if (count >= max_generations) {
+        return Result<void>::Failure(MakeError(ErrorCode::LimitExceeded, "ベースライン世代上限に達しました。既存世代は自動削除しません"));
+    }
+    return Result<void>::Success();
+}
+
+bool PathComponentEquals(const fs::path& left, const fs::path& right) {
+#ifdef _WIN32
+    const std::wstring left_part = left.native();
+    const std::wstring right_part = right.native();
+    if (left_part.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+        right_part.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) return false;
+    return CompareStringOrdinal(left_part.data(), static_cast<int>(left_part.size()),
+                                right_part.data(), static_cast<int>(right_part.size()), TRUE) == CSTR_EQUAL;
+#else
+    return left == right;
+#endif
+}
+
+bool IsSameOrWithinPath(const fs::path& candidate, const fs::path& parent) {
+    const fs::path normalized_candidate = candidate.lexically_normal();
+    const fs::path normalized_parent = parent.lexically_normal();
+    auto candidate_part = normalized_candidate.begin();
+    for (auto parent_part = normalized_parent.begin(); parent_part != normalized_parent.end(); ++parent_part, ++candidate_part) {
+        if (candidate_part == normalized_candidate.end() || !PathComponentEquals(*candidate_part, *parent_part)) return false;
+    }
+    return true;
+}
+
 bool IsAllowedEntryPath(const std::string& path, bool is_directory) {
     if (path == "manifest.json" || path == "target.json") return !is_directory;
     if (path == "box") return is_directory;
@@ -1101,6 +1378,8 @@ struct ManifestEntry {
 struct ParsedManifest {
     std::string format;
     std::uint64_t format_version{0};
+    std::string baseline_name;
+    std::string baseline_memo;
     std::vector<ManifestEntry> entries;
 };
 
@@ -1121,6 +1400,10 @@ public:
                 if (!ParseUnsigned(manifest.format_version)) return false;
             } else if (key == "entries") {
                 if (!ParseEntries(manifest.entries)) return false;
+            } else if (key == "baseline_name") {
+                if (!ParseString(manifest.baseline_name)) return false;
+            } else if (key == "baseline_memo") {
+                if (!ParseString(manifest.baseline_memo)) return false;
             } else if (key == "created_utc" || key == "box_name" || key == "app_name" ||
                        key == "sandboxie_version" || key == "boot_id" || key == "os_build" || key == "bitness") {
                 std::string ignored;
@@ -1130,7 +1413,8 @@ public:
             }
             if (Consume('}')) { closed = true; break; }
         } while (Consume(','));
-        if (!closed || keys.size() != 10) return false;
+        if (!closed || (keys.size() != 10 && keys.size() != 12)) return false;
+        if ((keys.count("baseline_name") != 0) != (keys.count("baseline_memo") != 0)) return false;
         SkipWhitespace();
         return position_ == text_.size();
     }
@@ -1639,10 +1923,15 @@ Result<ArchiveInfo> ProcessArchive(const fs::path& archive_path,
     const bool is_state = parsed_manifest.format == "sbxstate";
     const bool is_baseline = parsed_manifest.format == "sbxbase";
     if (is_state == is_baseline) return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::InvalidArchive, "manifestのformatが不正です"));
+    if (is_state && (!parsed_manifest.baseline_name.empty() || !parsed_manifest.baseline_memo.empty())) {
+        return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::InvalidArchive, "sbxstateにbaseline専用metadataがあります"));
+    }
     if (saw_memory && (is_baseline || !saw_memory_metadata || !IsValidTargetJson(memory_metadata))) {
         return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::InvalidArchive, "memory/regions.jsonがない、JSONが不正、またはベースラインにメモリデータがあります"));
     }
     info.kind = is_state ? ArchiveKind::State : ArchiveKind::Baseline;
+    info.baseline_name = parsed_manifest.baseline_name;
+    info.baseline_memo = parsed_manifest.baseline_memo;
     if (parsed_manifest.entries.size() + 1 != info.entries.size()) {
         return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::IntegrityError, "manifestのエントリ一覧件数が一致しません"));
     }
@@ -1888,6 +2177,12 @@ Result<void> PackDirectory(const std::string& source_directory,
         return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "Zstandard圧縮レベルが範囲外です"));
     }
     if (options.max_entries < 3 || options.max_total_bytes == 0 || options.max_manifest_bytes == 0) return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "上限値が不正です"));
+    if ((options.kind != ArchiveKind::State && options.kind != ArchiveKind::Baseline) ||
+        options.baseline_name.size() > 1024 || options.baseline_memo.size() > 65536 ||
+        !IsValidUtf8(options.baseline_name) || !IsValidUtf8(options.baseline_memo) ||
+        (options.kind == ArchiveKind::State && (!options.baseline_name.empty() || !options.baseline_memo.empty()))) {
+        return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "archive種別またはbaseline metadataが不正です"));
+    }
     if (options.target_json.size() > kDefaultMaxTargetBytes || !IsValidTargetJson(options.target_json)) {
         return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "target.jsonがサイズ上限を超えているか有効なUTF-8 JSONオブジェクトではありません"));
     }
@@ -1994,6 +2289,69 @@ Result<void> PackDirectory(const std::string& source_directory,
     return Result<void>::Success();
 }
 
+Result<BaselineSaveSummary> SaveBaseline(const std::string& box_directory,
+                                         const std::string& baseline_store_directory,
+                                         const BaselineSaveOptions& options) {
+    if (!options.confirm_all_box_processes_stopped || !options.confirm_registry_hives_unloaded) {
+        return Result<BaselineSaveSummary>::Failure(MakeError(
+            ErrorCode::RestorePreconditionFailed,
+            "保存前にボックス内の全プロセス停止とRegHive/RegHive.LOG*のアンロードを確認してください"));
+    }
+    if (options.name.empty() || options.name.size() > 1024 || options.memo.size() > 65536 ||
+        !IsValidUtf8(options.name) || !IsValidUtf8(options.memo) || options.max_generations == 0 ||
+        options.minimum_free_space_bytes == 0 || !options.pack_options.memory_snapshot_directory.empty()) {
+        return Result<BaselineSaveSummary>::Failure(MakeError(ErrorCode::InvalidArgument, "ベースライン名・メモ・上限値または保存オプションが不正です"));
+    }
+
+    auto safe_box = ValidateExistingDirectoryPath(box_directory, "FileRootPath");
+    if (!safe_box.ok) return Result<BaselineSaveSummary>::Failure(safe_box.error);
+    auto safe_store = ValidateExistingDirectoryPath(baseline_store_directory, "ベースライン保存先");
+    if (!safe_store.ok) return Result<BaselineSaveSummary>::Failure(safe_store.error);
+    const fs::path box = safe_box.value;
+    const fs::path store = safe_store.value;
+    if (IsSameOrWithinPath(store, box)) {
+        return Result<BaselineSaveSummary>::Failure(MakeError(ErrorCode::UnsafePath, "ベースライン保存先をFileRootPath自身またはその内部に置くことはできません"));
+    }
+
+    BaselineStoreLock generation_lock;
+    std::error_code lock_ec;
+    if (!generation_lock.Acquire(store / fs::u8path(".sbxstate-baseline-generations.lock"), lock_ec)) {
+        return Result<BaselineSaveSummary>::Failure(MakeError(
+            ErrorCode::IoError, "ベースライン世代ロックを取得できません（別の保存処理が進行中の可能性があります）: " +
+                                    lock_ec.message(), lock_ec.value()));
+    }
+    auto generations = CheckBaselineGenerationLimit(box, store, options.max_generations);
+    if (!generations.ok) return Result<BaselineSaveSummary>::Failure(generations.error);
+    auto free_space = CheckMinimumFreeSpace(store, options.minimum_free_space_bytes);
+    if (!free_space.ok) return Result<BaselineSaveSummary>::Failure(free_space.error);
+
+    std::string timestamp = UtcNow();
+    timestamp.erase(std::remove_if(timestamp.begin(), timestamp.end(), [](char c) {
+        return !((c >= '0' && c <= '9') || c == 'T' || c == 'Z');
+    }), timestamp.end());
+    const std::string prefix = BaselineGenerationPrefix(box);
+    if (prefix.empty()) return Result<BaselineSaveSummary>::Failure(MakeError(ErrorCode::IntegrityError, "ベースライン世代名を生成できません"));
+
+    PackOptions pack_options = options.pack_options;
+    pack_options.kind = ArchiveKind::Baseline;
+    pack_options.baseline_name = options.name;
+    pack_options.baseline_memo = options.memo;
+    for (unsigned attempt = 0; attempt < 32; ++attempt) {
+        const fs::path archive = store / fs::u8path(prefix + timestamp + "-" + RandomToken() + ".sbxbase");
+        auto packed = PackDirectory(box.u8string(), archive.u8string(), pack_options);
+        if (!packed.ok) {
+            if (packed.error.code == ErrorCode::DestinationExists) continue;
+            return Result<BaselineSaveSummary>::Failure(packed.error);
+        }
+        BaselineSaveSummary summary;
+        summary.archive_file = archive.u8string();
+        summary.name = options.name;
+        summary.memo = options.memo;
+        return Result<BaselineSaveSummary>::Success(std::move(summary));
+    }
+    return Result<BaselineSaveSummary>::Failure(MakeError(ErrorCode::IoError, "一意なベースライン世代ファイル名を確保できません"));
+}
+
 Result<ArchiveInfo> VerifyArchive(const std::string& archive_file, const VerifyOptions& options) {
     if (archive_file.empty()) return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::InvalidArgument, "アーカイブを指定してください"));
     return ProcessArchive(fs::u8path(archive_file), options, nullptr);
@@ -2034,10 +2392,11 @@ Result<void> ExtractArchive(const std::string& archive_file,
     return Result<void>::Success();
 }
 
-Result<TierARestoreSummary> RestoreTierAFromArchive(
+static Result<TierARestoreSummary> RestoreTierAFromArchiveImpl(
     const std::string& archive_file,
     const std::string& destination_box_directory,
-    const TierARestoreOptions& options) {
+    const TierARestoreOptions& options,
+    std::optional<ArchiveKind> required_kind) {
     if (archive_file.empty() || destination_box_directory.empty()) {
         return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::InvalidArgument, "アーカイブとボックスのFileRootPathを指定してください"));
     }
@@ -2045,6 +2404,9 @@ Result<TierARestoreSummary> RestoreTierAFromArchive(
         return Result<TierARestoreSummary>::Failure(MakeError(
             ErrorCode::RestorePreconditionFailed,
             "適用前にボックス内の全プロセス停止とRegHive/RegHive.LOG*のアンロードを確認してください"));
+    }
+    if (options.max_backup_generations == 0 || options.minimum_free_space_bytes == 0) {
+        return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::InvalidArgument, "直前バックアップ世代上限と空き容量下限は正数で指定してください"));
     }
 
     std::error_code ec;
@@ -2087,8 +2449,17 @@ Result<TierARestoreSummary> RestoreTierAFromArchive(
         }
     }
 
+    if (destination_exists) {
+        auto backup_limit = CheckTierABackupGenerationLimit(destination, options.max_backup_generations);
+        if (!backup_limit.ok) return Result<TierARestoreSummary>::Failure(backup_limit.error);
+    }
+
     auto verified = ProcessArchive(fs::u8path(archive_file), options.verification, nullptr);
     if (!verified.ok) return Result<TierARestoreSummary>::Failure(verified.error);
+    if (required_kind && verified.value.kind != *required_kind) {
+        return Result<TierARestoreSummary>::Failure(MakeError(
+            ErrorCode::InvalidArgument, "Reset App to Baselineには.sbxbaseアーカイブを指定してください"));
+    }
     bool has_box_directory = false;
     std::uint64_t box_payload_bytes = 0;
     std::set<std::string> explicit_box_directories;
@@ -2132,8 +2503,7 @@ Result<TierARestoreSummary> RestoreTierAFromArchive(
     allocation_unit = static_cast<std::uint64_t>(volume_stats.f_frsize != 0 ? volume_stats.f_frsize : volume_stats.f_bsize);
 #endif
     if (allocation_unit == 0) return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::IoError, "復元先の割当単位がゼロです"));
-    constexpr std::uint64_t kRestoreSpaceReserve = 1024 * 1024;
-    std::uint64_t estimated_allocation = kRestoreSpaceReserve;
+    std::uint64_t estimated_allocation = options.minimum_free_space_bytes;
     for (const auto& entry : verified.value.entries) {
         if (entry.path != "box" && entry.path.rfind("box/", 0) != 0) continue;
         const std::uint64_t data_clusters = entry.is_directory || entry.size == 0
@@ -2175,7 +2545,7 @@ Result<TierARestoreSummary> RestoreTierAFromArchive(
         estimated_allocation += directory_allocation;
     }
     if (disk.available < estimated_allocation) {
-        return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::InsufficientSpace, "クラスタ丸め・明示／暗黙の各ディレクトリ・各エントリの管理領域・1 MiBの予備領域を含む復元容量が不足しています"));
+        return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::InsufficientSpace, "クラスタ丸め・明示／暗黙の各ディレクトリ・各エントリの管理領域・設定した予備領域を含む復元容量が不足しています"));
     }
 
     fs::path staging;
@@ -2241,9 +2611,10 @@ Result<TierARestoreSummary> RestoreTierAFromArchive(
     fs::path backup;
     bool previous_box_backed_up = false;
     if (destination_exists) {
+        const auto backup_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(options.max_wait_ms);
         for (int attempt = 0; attempt < 32; ++attempt) {
-            backup = parent / fs::u8path(destination.filename().u8string() + ".sbxbak" + RandomSuffix());
-            if (AtomicRenameNoReplace(destination, backup, ec)) { previous_box_backed_up = true; break; }
+            backup = parent / fs::u8path(destination.filename().u8string() + ".sbxbak-" + RandomToken());
+            if (MoveWithRetry(destination, backup, backup_deadline, ec)) { previous_box_backed_up = true; break; }
             std::error_code collision_ec;
             const auto backup_status = fs::symlink_status(backup, collision_ec);
             if (!collision_ec && backup_status.type() != fs::file_type::not_found) { ec.clear(); continue; }
@@ -2263,10 +2634,12 @@ Result<TierARestoreSummary> RestoreTierAFromArchive(
     if (ConsumeTierARestoreTestFault(TierARestoreTestFault::Publish)) {
         ec = std::make_error_code(std::errc::io_error);
     } else {
-        published = AtomicRenameNoReplace(staging, destination, ec);
+        published = MoveWithRetry(staging, destination,
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(options.max_wait_ms), ec);
     }
 #else
-    published = AtomicRenameNoReplace(staging, destination, ec);
+    published = MoveWithRetry(staging, destination,
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(options.max_wait_ms), ec);
 #endif
     if (!published) {
         const std::error_code publish_ec = ec;
@@ -2277,10 +2650,12 @@ Result<TierARestoreSummary> RestoreTierAFromArchive(
             if (ConsumeTierARestoreTestFault(TierARestoreTestFault::Rollback)) {
                 rollback_ec = std::make_error_code(std::errc::io_error);
             } else {
-                rolled_back = AtomicRenameNoReplace(backup, destination, rollback_ec);
+                rolled_back = MoveWithRetry(backup, destination,
+                    std::chrono::steady_clock::now() + std::chrono::milliseconds(options.max_wait_ms), rollback_ec);
             }
 #else
-            rolled_back = AtomicRenameNoReplace(backup, destination, rollback_ec);
+            rolled_back = MoveWithRetry(backup, destination,
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(options.max_wait_ms), rollback_ec);
 #endif
             if (!rolled_back) {
                 return Result<TierARestoreSummary>::Failure(MakeError(
@@ -2316,7 +2691,9 @@ Result<TierARestoreSummary> RestoreTierAFromArchive(
             ? ec
             : std::make_error_code(std::errc::state_not_recoverable);
         std::error_code stage_move_ec;
-        if (!AtomicRenameNoReplace(destination, staging, stage_move_ec)) {
+        if (!MoveWithRetry(destination, staging,
+                           std::chrono::steady_clock::now() + std::chrono::milliseconds(options.max_wait_ms),
+                           stage_move_ec)) {
             return Result<TierARestoreSummary>::Failure(MakeError(
                 ErrorCode::IoError,
                 "新しいbox/のルート権限適用に失敗し、非公開ステージへ戻せません。旧ボックスのバックアップは保持: " +
@@ -2329,10 +2706,12 @@ Result<TierARestoreSummary> RestoreTierAFromArchive(
         if (ConsumeTierARestoreTestFault(TierARestoreTestFault::Rollback)) {
             rollback_ec = std::make_error_code(std::errc::io_error);
         } else {
-            rolled_back = AtomicRenameNoReplace(backup, destination, rollback_ec);
+            rolled_back = MoveWithRetry(backup, destination,
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(options.max_wait_ms), rollback_ec);
         }
 #else
-        rolled_back = AtomicRenameNoReplace(backup, destination, rollback_ec);
+        rolled_back = MoveWithRetry(backup, destination,
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(options.max_wait_ms), rollback_ec);
 #endif
         if (!rolled_back) {
             return Result<TierARestoreSummary>::Failure(MakeError(
@@ -2369,6 +2748,37 @@ Result<TierARestoreSummary> RestoreTierAFromArchive(
     summary.archive_entries = verified.value.entries.size();
     summary.box_payload_bytes = box_payload_bytes;
     return Result<TierARestoreSummary>::Success(std::move(summary));
+}
+
+Result<TierARestoreSummary> RestoreTierAFromArchive(
+    const std::string& archive_file,
+    const std::string& destination_box_directory,
+    const TierARestoreOptions& options) {
+    return RestoreTierAFromArchiveImpl(archive_file, destination_box_directory, options, std::nullopt);
+}
+
+Result<TierARestoreSummary> ResetAppToBaseline(
+    const std::string& baseline_archive_file,
+    const std::string& destination_box_directory,
+    const TierARestoreOptions& options) {
+    if (!options.confirm_all_box_processes_stopped || !options.confirm_registry_hives_unloaded) {
+        return Result<TierARestoreSummary>::Failure(MakeError(
+            ErrorCode::RestorePreconditionFailed,
+            "巻き戻し前にボックス内の全プロセス停止とRegHive/RegHive.LOG*のアンロードを確認してください"));
+    }
+    if (baseline_archive_file.empty()) {
+        return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::InvalidArgument, "ベースラインアーカイブを指定してください"));
+    }
+    const fs::path archive = fs::u8path(baseline_archive_file);
+    if (HasReparsePoint(archive)) {
+        return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::UnsafePath, "ベースラインアーカイブのsymlink/reparse pointは拒否しました"));
+    }
+    std::error_code ec;
+    const auto archive_status = fs::symlink_status(archive, ec);
+    if (ec || !fs::is_regular_file(archive_status)) {
+        return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::InvalidArgument, "ベースラインアーカイブは通常ファイルである必要があります", ec.value()));
+    }
+    return RestoreTierAFromArchiveImpl(archive.u8string(), destination_box_directory, options, ArchiveKind::Baseline);
 }
 
 Result<RegistryMaintenanceSummary> ResetRegistryOnly(

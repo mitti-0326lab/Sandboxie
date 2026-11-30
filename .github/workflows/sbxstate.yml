@@ -144,6 +144,32 @@ jobs:
           $backup = Get-ChildItem -LiteralPath $restoreParent -Directory -Filter "TestBox.sbxbak*" | Select-Object -First 1
           if ($null -eq $backup) { throw "Tier A restore did not create its automatic .sbxbak" }
           if ([System.IO.File]::ReadAllText((Join-Path $backup.FullName "old-state.txt")) -ne "preserve this old state") { throw "Automatic .sbxbak did not preserve the previous box" }
+          # SBXSTATE: Exercise baseline generations and reset only on a disposable dummy tree.
+          $baselineParent = Join-Path $root "baseline-parent"
+          $baselineBox = Join-Path $baselineParent "TestBaselineBox"
+          $baselineStore = Join-Path $baselineParent "baseline-store"
+          New-Item -ItemType Directory -Force $baselineBox, $baselineStore | Out-Null
+          [System.IO.File]::WriteAllText((Join-Path $baselineBox "clean-state.txt"), "baseline bytes", [System.Text.UTF8Encoding]::new($false))
+          [System.IO.File]::WriteAllText((Join-Path $baselineBox "RegHive"), "baseline-hive", [System.Text.UTF8Encoding]::new($false))
+          $baselineOutput = & $exe save-baseline $baselineBox $baselineStore --name "CI installer baseline" --memo "dummy-only" --apply --confirm-processes-stopped --confirm-registry-unloaded --max-generations 1
+          if ($LASTEXITCODE -ne 0) { throw "Baseline save failed with exit code $LASTEXITCODE" }
+          $baselinePathLine = @($baselineOutput | Where-Object { $_ -like "Baseline saved: *" } | Select-Object -First 1)
+          if ($baselinePathLine.Count -eq 0) { throw "Baseline save did not report its archive path" }
+          $baselineArchive = ($baselinePathLine[0] -replace '^Baseline saved: ', '')
+          $verifyOutput = & $exe verify $baselineArchive
+          if ($LASTEXITCODE -ne 0) { throw "Named baseline verification failed with exit code $LASTEXITCODE" }
+          if (($verifyOutput -join "`n") -notmatch 'Baseline: CI installer baseline' -or ($verifyOutput -join "`n") -notmatch 'Memo: dummy-only') { throw "Baseline metadata was not preserved: $verifyOutput" }
+          & $exe save-baseline $baselineBox $baselineStore --name "Refused second generation" --memo "limit smoke" --apply --confirm-processes-stopped --confirm-registry-unloaded --max-generations 1
+          if ($LASTEXITCODE -eq 0) { throw "Baseline generation limit was not enforced" }
+          if (@(Get-ChildItem -LiteralPath $baselineStore -File -Filter "*.sbxbase").Count -ne 1) { throw "Unexpected baseline generation count after limit refusal" }
+          [System.IO.File]::WriteAllText((Join-Path $baselineBox "post-baseline.txt"), "must-be-backed-up", [System.Text.UTF8Encoding]::new($false))
+          & $exe reset-to-baseline $baselineBox $baselineArchive --apply --confirm-processes-stopped --confirm-registry-unloaded --max-backups 1 --max-wait-ms 0
+          if ($LASTEXITCODE -ne 0) { throw "Baseline reset failed with exit code $LASTEXITCODE" }
+          if ([System.IO.File]::ReadAllText((Join-Path $baselineBox "clean-state.txt")) -ne "baseline bytes") { throw "Baseline reset content mismatch" }
+          if ([System.IO.File]::ReadAllText((Join-Path $baselineBox "RegHive")) -ne "baseline-hive") { throw "Baseline reset did not restore RegHive" }
+          if (Test-Path -LiteralPath (Join-Path $baselineBox "post-baseline.txt")) { throw "Baseline reset merged instead of replacing the box" }
+          $baselineBackup = Get-ChildItem -LiteralPath $baselineParent -Directory -Filter "TestBaselineBox.sbxbak*" | Select-Object -First 1
+          if ($null -eq $baselineBackup -or [System.IO.File]::ReadAllText((Join-Path $baselineBackup.FullName "post-baseline.txt")) -ne "must-be-backed-up") { throw "Baseline reset did not preserve the immediate pre-reset box" }
           # SBXSTATE: Exercise registry-only maintenance only on a disposable dummy tree.
           $registryParent = Join-Path $root "registry-parent"
           $registryBox = Join-Path $registryParent "RegistryBox"

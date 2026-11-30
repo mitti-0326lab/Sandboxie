@@ -349,6 +349,117 @@ int main() {
     auto baseline_verify = baseline_pack.ok ? sbxstate::VerifyArchive(baseline.u8string()) : sbxstate::Result<sbxstate::ArchiveInfo>::Failure(baseline_pack.error);
     Check(baseline_verify.ok && baseline_verify.value.kind == sbxstate::ArchiveKind::Baseline, "baseline archive kind and manifest");
 
+    sbxstate::BaselineSaveOptions baseline_save_options;
+    baseline_save_options.name = "Installer baseline";
+    baseline_save_options.memo = "初回インストール直後";
+    baseline_save_options.max_generations = 1;
+    auto unconfirmed_baseline_save = sbxstate::SaveBaseline(source.u8string(), archives.u8string(), baseline_save_options);
+    Check(!unconfirmed_baseline_save.ok && unconfirmed_baseline_save.error.code == sbxstate::ErrorCode::RestorePreconditionFailed,
+          "baseline save requires process-stop and hive-unload confirmations");
+    baseline_save_options.confirm_all_box_processes_stopped = true;
+    baseline_save_options.confirm_registry_hives_unloaded = true;
+    baseline_save_options.pack_options.box_name = "TestBox";
+    auto saved_baseline = sbxstate::SaveBaseline(source.u8string(), archives.u8string(), baseline_save_options);
+    Check(saved_baseline.ok && fs::exists(fs::u8path(saved_baseline.value.archive_file)),
+          saved_baseline.ok ? "save named baseline generation" : "save baseline: " + saved_baseline.error.message);
+    if (saved_baseline.ok) {
+        Check(fs::exists(archives / ".sbxstate-baseline-generations.lock"),
+              "baseline saves serialize the generation-cap check with a persistent store lock");
+        auto baseline_metadata = sbxstate::VerifyArchive(saved_baseline.value.archive_file);
+        Check(baseline_metadata.ok && baseline_metadata.value.kind == sbxstate::ArchiveKind::Baseline &&
+              baseline_metadata.value.baseline_name == "Installer baseline" &&
+              baseline_metadata.value.baseline_memo == "初回インストール直後",
+              "baseline archive verifies its UTF-8 display name and memo");
+        auto capped_baseline = sbxstate::SaveBaseline(source.u8string(), archives.u8string(), baseline_save_options);
+        Check(!capped_baseline.ok && capped_baseline.error.code == sbxstate::ErrorCode::LimitExceeded,
+              "baseline generation cap refuses a save without deleting prior generations");
+
+        const fs::path nested_baseline_store = source / "nested-baselines";
+        fs::create_directories(nested_baseline_store, ec);
+        auto nested_store_save = sbxstate::SaveBaseline(source.u8string(), nested_baseline_store.u8string(), baseline_save_options);
+        Check(!nested_store_save.ok && nested_store_save.error.code == sbxstate::ErrorCode::UnsafePath,
+              "baseline store inside FileRootPath is rejected");
+#ifdef _WIN32
+        const fs::path case_alias_box = source.parent_path() / "SOURCE-BOX";
+        auto case_alias_nested_store = sbxstate::SaveBaseline(case_alias_box.u8string(), nested_baseline_store.u8string(), baseline_save_options);
+        Check(!case_alias_nested_store.ok && case_alias_nested_store.error.code == sbxstate::ErrorCode::UnsafePath,
+              "Windows case-insensitive FileRootPath alias cannot bypass nested baseline-store rejection");
+        const fs::path trailing_dot_alias_box = source.parent_path() / "source-box.";
+        auto trailing_dot_nested_store = sbxstate::SaveBaseline(trailing_dot_alias_box.u8string(), nested_baseline_store.u8string(), baseline_save_options);
+        Check(!trailing_dot_nested_store.ok,
+              "Windows trailing-dot FileRootPath alias cannot place a baseline store inside the box");
+
+        const fs::path case_box = root / "case-box";
+        const fs::path case_store = root / "case-baselines";
+        fs::create_directories(case_box, ec);
+        fs::create_directories(case_store, ec);
+        Check(!ec && WriteText(case_box / "state.txt", "case identity"), "create Windows baseline case-alias fixture");
+        auto case_first = sbxstate::SaveBaseline(case_box.u8string(), case_store.u8string(), baseline_save_options);
+        const fs::path case_alias = case_box.parent_path() / "CASE-BOX";
+        auto case_second = sbxstate::SaveBaseline(case_alias.u8string(), case_store.u8string(), baseline_save_options);
+        Check(case_first.ok && !case_second.ok && case_second.error.code == sbxstate::ErrorCode::LimitExceeded,
+              "Windows case aliases share one baseline generation-cap identity");
+#endif
+
+        const fs::path baseline_target_parent = root / "baseline-reset-parent";
+        const fs::path baseline_target = baseline_target_parent / "TestBox";
+        fs::create_directories(baseline_target, ec);
+        Check(!ec && WriteText(baseline_target / "old-state.txt", "preserve-before-baseline-reset"),
+              "create baseline reset target with pre-reset data");
+        sbxstate::TierARestoreOptions baseline_restore_options;
+        auto unconfirmed_baseline_reset = sbxstate::ResetAppToBaseline(
+            saved_baseline.value.archive_file, baseline_target.u8string(), baseline_restore_options);
+        Check(!unconfirmed_baseline_reset.ok && unconfirmed_baseline_reset.error.code == sbxstate::ErrorCode::RestorePreconditionFailed &&
+              ReadText(baseline_target / "old-state.txt") == "preserve-before-baseline-reset",
+              "baseline reset requires safety attestations and leaves box unchanged when missing");
+        baseline_restore_options.confirm_all_box_processes_stopped = true;
+        baseline_restore_options.confirm_registry_hives_unloaded = true;
+        auto reject_state_as_baseline = sbxstate::ResetAppToBaseline(
+            archive.u8string(), baseline_target.u8string(), baseline_restore_options);
+        Check(!reject_state_as_baseline.ok && reject_state_as_baseline.error.code == sbxstate::ErrorCode::InvalidArgument &&
+              ReadText(baseline_target / "old-state.txt") == "preserve-before-baseline-reset",
+              "baseline reset rejects a .sbxstate archive before changing the box");
+        auto baseline_reset = sbxstate::ResetAppToBaseline(
+            saved_baseline.value.archive_file, baseline_target.u8string(), baseline_restore_options);
+        Check(baseline_reset.ok && baseline_reset.value.kind == sbxstate::ArchiveKind::Baseline &&
+              baseline_reset.value.previous_box_backed_up && !baseline_reset.value.backup_directory.empty(),
+              baseline_reset.ok ? "reset box to named baseline" : "reset baseline: " + baseline_reset.error.message);
+        if (baseline_reset.ok) {
+            const fs::path immediate_backup = fs::u8path(baseline_reset.value.backup_directory);
+            Check(ReadText(immediate_backup / "old-state.txt") == "preserve-before-baseline-reset" &&
+                  ReadText(baseline_target / "drive" / "C" / "Users" / "Test" / "state.txt") == "hello\nworld\n" &&
+                  !fs::exists(baseline_target / "old-state.txt"),
+                  "baseline reset swaps the full box and preserves the immediately previous state as .sbxbak");
+            Check(WriteText(baseline_target / "after-reset.txt", "must-remain-on-cap-refusal"),
+                  "write post-reset marker before backup-generation refusal");
+            baseline_restore_options.max_backup_generations = 1;
+            auto capped_baseline_reset = sbxstate::ResetAppToBaseline(
+                saved_baseline.value.archive_file, baseline_target.u8string(), baseline_restore_options);
+            Check(!capped_baseline_reset.ok && capped_baseline_reset.error.code == sbxstate::ErrorCode::LimitExceeded &&
+                  ReadText(baseline_target / "after-reset.txt") == "must-remain-on-cap-refusal" &&
+                  fs::exists(immediate_backup / "old-state.txt"),
+                  "baseline reset backup cap stops before changing current box or deleting prior backup");
+        }
+
+        const fs::path baseline_swap_archive = archives / "baseline-swap-target.sbxbase";
+        fs::copy_file(saved_baseline.value.archive_file, baseline_swap_archive, fs::copy_options::overwrite_existing, ec);
+        const fs::path baseline_swap_box = root / "baseline-swap-box";
+        fs::create_directories(baseline_swap_box, ec);
+        Check(!ec && WriteText(baseline_swap_box / "old-state.txt", "preserve-before-kind-swap"),
+              "create baseline archive kind-swap fixture");
+        sbxstate::SetTierARestoreTestArchiveReplacementForTesting(archive.u8string());
+        sbxstate::SetTierARestoreTestFaultMaskForTesting(
+            static_cast<std::uint32_t>(sbxstate::TierARestoreTestFault::ReplaceArchiveAfterVerification));
+        auto baseline_kind_swap = sbxstate::ResetAppToBaseline(
+            baseline_swap_archive.u8string(), baseline_swap_box.u8string(), baseline_restore_options);
+        sbxstate::SetTierARestoreTestFaultMaskForTesting(0);
+        sbxstate::SetTierARestoreTestArchiveReplacementForTesting("");
+        Check(!baseline_kind_swap.ok && baseline_kind_swap.error.code == sbxstate::ErrorCode::IntegrityError &&
+              ReadText(baseline_swap_box / "old-state.txt") == "preserve-before-kind-swap" &&
+              CountPathsWithPrefix(root, "baseline-swap-box") == 1,
+              "baseline-only reset rejects a state archive swapped in after initial verification");
+    }
+
     const fs::path version10 = archives / "manifest-version-10.sbxstate";
     Check(WriteUnsupportedManifestVersionArchive(version10), "create unsupported manifest-version fixture");
     auto version10_result = sbxstate::VerifyArchive(version10.u8string());

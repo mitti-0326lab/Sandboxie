@@ -33,6 +33,8 @@ void PrintUsage() {
         "  SbxState verify <archive>\n"
         "  SbxState extract <archive> <new-destination-dir>\n"
         "  SbxState restore-tier-a <archive> <box-dir> --apply --confirm-processes-stopped --confirm-registry-unloaded\n"
+        "  SbxState save-baseline <box-dir> <baseline-store-dir> --name NAME --memo TEXT --apply --confirm-processes-stopped --confirm-registry-unloaded [--max-generations N]\n"
+        "  SbxState reset-to-baseline <box-dir> <baseline.sbxbase> --apply --confirm-processes-stopped --confirm-registry-unloaded [--max-backups N] [--max-wait-ms N]\n"
         "  SbxState reset-registry-only <box-dir> --apply --confirm-processes-stopped --confirm-registry-unloaded [--max-backups N] [--max-wait-ms N]\n"
         "  SbxState restore-registry-backup <box-dir> <backup-dir> --apply --confirm-processes-stopped --confirm-registry-unloaded [--max-wait-ms N]\n"
         "  SbxState capture-memory <pid> <new-snapshot-dir> --acknowledge-sensitive-data\n\n"
@@ -40,6 +42,7 @@ void PrintUsage() {
         "validates checksums, then atomically renames the complete result into place.\n"
         "Tier A restore is a prototype: only box/ is applied and the old directory is retained as .sbxbak.\n"
         "The process-stop/hive-unload switches are caller attestations, not Sandboxie checks; use test folders only.\n"
+        "Baseline reset keeps the previous box in a sibling .sbxbak generation and never auto-deletes old backups.\n"
         "Registry-only reset moves RegHive and RegHive.LOG* to a private sibling backup; it does not check Sandboxie state.\n"
         "Per-file ACLs, alternate streams, hardlinks, timestamps, and file attributes are not archived.\n";
     std::cout << "Memory capture is experimental, contains sensitive process data, and is not restorable.\n";
@@ -125,6 +128,10 @@ int Verify(const std::vector<std::string>& args) {
     std::cout << "Valid " << (result.value.kind == sbxstate::ArchiveKind::State ? ".sbxstate" : ".sbxbase")
               << " archive; entries=" << result.value.entries.size()
               << ", uncompressed-bytes=" << result.value.total_uncompressed_bytes << '\n';
+    if (result.value.kind == sbxstate::ArchiveKind::Baseline && !result.value.baseline_name.empty()) {
+        std::cout << "Baseline: " << result.value.baseline_name << '\n'
+                  << "Memo: " << result.value.baseline_memo << '\n';
+    }
     Log("verify completed entries=" + std::to_string(result.value.entries.size()));
     return 0;
 }
@@ -174,6 +181,77 @@ bool ParseUint32Option(const std::string& text, std::uint32_t& value) {
     const char* end = begin + text.size();
     const auto parsed = std::from_chars(begin, end, value, 10);
     return parsed.ec == std::errc{} && parsed.ptr == end;
+}
+
+int SaveBaselineCommand(const std::vector<std::string>& args) {
+    if (args.size() < 11) { PrintUsage(); return 2; }
+    sbxstate::BaselineSaveOptions options;
+    bool apply = false;
+    bool saw_name = false;
+    bool saw_memo = false;
+    for (std::size_t i = 4; i < args.size(); ++i) {
+        if (args[i] == "--apply") apply = true;
+        else if (args[i] == "--confirm-processes-stopped") options.confirm_all_box_processes_stopped = true;
+        else if (args[i] == "--confirm-registry-unloaded") options.confirm_registry_hives_unloaded = true;
+        else if ((args[i] == "--name" || args[i] == "--memo" || args[i] == "--max-generations") && i + 1 < args.size()) {
+            const std::string option = args[i];
+            const std::string value = args[++i];
+            if (option == "--name") { options.name = value; saw_name = true; }
+            else if (option == "--memo") { options.memo = value; saw_memo = true; }
+            else if (!ParseUint32Option(value, options.max_generations)) {
+                std::cerr << "Invalid numeric option value.\n";
+                return 2;
+            }
+        } else {
+            std::cerr << "Unknown or incomplete option: " << args[i] << '\n';
+            return 2;
+        }
+    }
+    if (!apply || !saw_name || !saw_memo) { PrintUsage(); return 2; }
+    options.pack_options.kind = sbxstate::ArchiveKind::Baseline;
+    options.pack_options.box_name = fs::u8path(args[2]).filename().u8string();
+    Log("save baseline started box=" + args[2] + " store=" + args[3] + " name=" + options.name);
+    const auto result = sbxstate::SaveBaseline(args[2], args[3], options);
+    if (!result.ok) { PrintError(result.error); return 1; }
+    std::cout << "Baseline saved: " << result.value.archive_file << '\n'
+              << "Name: " << result.value.name << '\n'
+              << "Memo: " << result.value.memo << '\n';
+    Log("save baseline completed archive=" + result.value.archive_file + " name=" + result.value.name);
+    return 0;
+}
+
+int ResetToBaselineCommand(const std::vector<std::string>& args) {
+    if (args.size() < 7) { PrintUsage(); return 2; }
+    sbxstate::TierARestoreOptions options;
+    bool apply = false;
+    for (std::size_t i = 4; i < args.size(); ++i) {
+        if (args[i] == "--apply") apply = true;
+        else if (args[i] == "--confirm-processes-stopped") options.confirm_all_box_processes_stopped = true;
+        else if (args[i] == "--confirm-registry-unloaded") options.confirm_registry_hives_unloaded = true;
+        else if ((args[i] == "--max-backups" || args[i] == "--max-wait-ms") && i + 1 < args.size()) {
+            const std::string option = args[i];
+            std::uint32_t value = 0;
+            if (!ParseUint32Option(args[++i], value)) {
+                std::cerr << "Invalid numeric option value.\n";
+                return 2;
+            }
+            if (option == "--max-backups") options.max_backup_generations = value;
+            else options.max_wait_ms = value;
+        } else {
+            std::cerr << "Unknown or incomplete option: " << args[i] << '\n';
+            return 2;
+        }
+    }
+    if (!apply) { PrintUsage(); return 2; }
+    Log("reset to baseline started box=" + args[2] + " archive=" + args[3]);
+    const auto result = sbxstate::ResetAppToBaseline(args[3], args[2], options);
+    if (!result.ok) { PrintError(result.error); return 1; }
+    std::cout << "Baseline applied to box/ only; memory ignored and no process was launched.\n"
+              << "Caller attestations were accepted but Sandboxie state was not inspected.\n"
+              << "Previous box preserved at: " << result.value.backup_directory << '\n';
+    Log("reset to baseline completed backup=" + result.value.backup_directory +
+        " bytes=" + std::to_string(result.value.box_payload_bytes));
+    return 0;
 }
 
 int ResetRegistryOnlyCommand(const std::vector<std::string>& args) {
@@ -359,6 +437,8 @@ int Run(const std::vector<std::string>& args) {
     if (command == "verify") return Verify(args);
     if (command == "extract") return Extract(args);
     if (command == "restore-tier-a") return RestoreTierA(args);
+    if (command == "save-baseline") return SaveBaselineCommand(args);
+    if (command == "reset-to-baseline") return ResetToBaselineCommand(args);
     if (command == "reset-registry-only") return ResetRegistryOnlyCommand(args);
     if (command == "restore-registry-backup") return RestoreRegistryBackupCommand(args);
     if (command == "capture-memory") return CaptureMemory(args);

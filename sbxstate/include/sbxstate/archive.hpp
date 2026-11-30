@@ -78,6 +78,8 @@ struct PackOptions {
     ArchiveKind kind{ArchiveKind::State};
     std::string box_name;
     std::string app_name;
+    std::string baseline_name;
+    std::string baseline_memo;
     std::string sandboxie_version;
     std::string boot_id;
     std::string os_build;
@@ -105,6 +107,9 @@ struct TierARestoreOptions {
     // processes or prove that the RegHive has been unloaded.
     bool confirm_all_box_processes_stopped{false};
     bool confirm_registry_hives_unloaded{false};
+    std::uint32_t max_backup_generations{20};
+    std::uint32_t max_wait_ms{5000};
+    std::uint64_t minimum_free_space_bytes{1ULL << 20};
     VerifyOptions verification{};
 };
 
@@ -158,8 +163,27 @@ struct ArchiveEntryInfo {
 
 struct ArchiveInfo {
     ArchiveKind kind{ArchiveKind::State};
+    std::string baseline_name;
+    std::string baseline_memo;
     std::vector<ArchiveEntryInfo> entries;
     std::uint64_t total_uncompressed_bytes{0};
+};
+
+struct BaselineSaveOptions {
+    // Caller attestations only; this library does not inspect Sandboxie process/hive state.
+    bool confirm_all_box_processes_stopped{false};
+    bool confirm_registry_hives_unloaded{false};
+    std::string name;
+    std::string memo;
+    std::uint32_t max_generations{20};
+    std::uint64_t minimum_free_space_bytes{1ULL << 20};
+    PackOptions pack_options{};
+};
+
+struct BaselineSaveSummary {
+    std::string archive_file;
+    std::string name;
+    std::string memo;
 };
 
 // Packs a quiesced box directory into one Zstandard-framed .sbxstate/.sbxbase file.
@@ -168,6 +192,12 @@ struct ArchiveInfo {
 Result<void> PackDirectory(const std::string& source_directory,
                            const std::string& archive_file,
                            const PackOptions& options = {});
+
+// Saves a named .sbxbase generation into a caller-selected store directory. The source
+// must be quiesced; no existing generation is overwritten or automatically deleted.
+Result<BaselineSaveSummary> SaveBaseline(const std::string& box_directory,
+                                         const std::string& baseline_store_directory,
+                                         const BaselineSaveOptions& options);
 
 // Validates the container framing, format version, paths and SHA-256 for every entry.
 Result<ArchiveInfo> VerifyArchive(const std::string& archive_file,
@@ -192,6 +222,13 @@ Result<void> ExtractArchive(const std::string& archive_file,
 // or SandMan UI. destination_box_directory must already exist as a normal directory.
 Result<TierARestoreSummary> RestoreTierAFromArchive(
     const std::string& archive_file,
+    const std::string& destination_box_directory,
+    const TierARestoreOptions& options = {});
+
+// Applies only a verified .sbxbase box/ tree. The current box is preserved as a sibling
+// .sbxbak generation before publication; memory/ is ignored and no process is launched.
+Result<TierARestoreSummary> ResetAppToBaseline(
+    const std::string& baseline_archive_file,
     const std::string& destination_box_directory,
     const TierARestoreOptions& options = {});
 
