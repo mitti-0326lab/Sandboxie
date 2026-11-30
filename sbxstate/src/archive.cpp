@@ -17,6 +17,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <ostream>
 #include <random>
 #include <set>
@@ -25,6 +26,7 @@
 #include <streambuf>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -67,12 +69,25 @@ using Digest = std::array<std::uint8_t, 32>;
 #if defined(SBXSTATE_ENABLE_TEST_HOOKS)
 std::atomic<std::uint32_t> g_tier_a_test_fault_mask{0};
 std::string g_tier_a_test_archive_replacement;
+std::atomic<std::uint32_t> g_registry_maintenance_test_fault_mask{0};
 
 bool ConsumeTierARestoreTestFault(TierARestoreTestFault fault) {
     const std::uint32_t bit = static_cast<std::uint32_t>(fault);
     std::uint32_t current = g_tier_a_test_fault_mask.load(std::memory_order_relaxed);
     while ((current & bit) != 0) {
         if (g_tier_a_test_fault_mask.compare_exchange_weak(
+                current, current & ~bit, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ConsumeRegistryMaintenanceTestFault(RegistryMaintenanceTestFault fault) {
+    const std::uint32_t bit = static_cast<std::uint32_t>(fault);
+    std::uint32_t current = g_registry_maintenance_test_fault_mask.load(std::memory_order_relaxed);
+    while ((current & bit) != 0) {
+        if (g_registry_maintenance_test_fault_mask.compare_exchange_weak(
                 current, current & ~bit, std::memory_order_relaxed, std::memory_order_relaxed)) {
             return true;
         }
@@ -613,6 +628,8 @@ bool WriteRecordHeader(ZstdWriter& writer, std::uint8_t kind, const Entry& entry
 
 std::string RandomSuffix() {
     static std::mt19937_64 generator(std::random_device{}());
+    static std::mutex generator_mutex;
+    const std::lock_guard<std::mutex> lock(generator_mutex);
     std::ostringstream out;
     out << ".sbxstate-tmp-" << std::hex << generator();
     return out.str();
@@ -884,6 +901,184 @@ bool AtomicRenameNoReplace(const fs::path& from, const fs::path& to, std::error_
     ec = std::make_error_code(std::errc::operation_not_supported);
     return false;
 #endif
+}
+
+bool IsRegistryHiveEntryName(const std::string& name) {
+    auto lower_ascii = [](char c) {
+        return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    std::string lowered;
+    lowered.reserve(name.size());
+    for (const char c : name) lowered.push_back(lower_ascii(c));
+    return lowered == "reghive" || lowered.rfind("reghive.log", 0) == 0;
+}
+
+std::string LowerAscii(std::string value) {
+    for (char& c : value) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return value;
+}
+
+Result<fs::path> ValidateExistingDirectoryPath(const std::string& supplied, const std::string& label) {
+    if (supplied.empty()) {
+        return Result<fs::path>::Failure(MakeError(ErrorCode::InvalidArgument, label + "を指定してください"));
+    }
+    std::error_code ec;
+    fs::path path = fs::absolute(fs::u8path(supplied), ec);
+    if (ec) return Result<fs::path>::Failure(MakeError(ErrorCode::InvalidArgument, label + "を絶対パスにできません: " + ec.message(), ec.value()));
+    path = path.lexically_normal();
+    if (path.root_path().empty() || path.filename().empty() || path.parent_path() == path.root_path()) {
+        return Result<fs::path>::Failure(MakeError(ErrorCode::UnsafePath, label + "にファイルシステム直下またはルート自体は指定できません"));
+    }
+
+    fs::path current = path.root_path();
+    for (const auto& component : path.relative_path()) {
+        current /= component;
+        std::error_code status_ec;
+        const auto status = fs::symlink_status(current, status_ec);
+        if (status_ec || status.type() == fs::file_type::not_found) {
+            return Result<fs::path>::Failure(MakeError(ErrorCode::InvalidArgument, label + "または親ディレクトリを確認できません: " + current.u8string(), status_ec.value()));
+        }
+        if (HasReparsePoint(current)) {
+            return Result<fs::path>::Failure(MakeError(ErrorCode::UnsafePath, label + "へのsymlink/reparse point経由のアクセスは拒否しました: " + current.u8string()));
+        }
+        if (!fs::is_directory(status)) {
+            return Result<fs::path>::Failure(MakeError(ErrorCode::InvalidArgument, label + "の各パス要素は通常のディレクトリである必要があります: " + current.u8string()));
+        }
+    }
+    return Result<fs::path>::Success(std::move(path));
+}
+
+Result<std::vector<fs::path>> EnumerateRegistryHiveFiles(const fs::path& directory,
+                                                         bool reject_other_entries,
+                                                         std::uint64_t max_bytes,
+                                                         std::uint64_t& total_bytes) {
+    std::vector<fs::path> files;
+    std::set<std::string> folded_names;
+    total_bytes = 0;
+    std::error_code ec;
+    fs::directory_iterator iterator(directory, ec);
+    const fs::directory_iterator end;
+    if (ec) return Result<std::vector<fs::path>>::Failure(MakeError(ErrorCode::IoError, "レジストリ用バックアップフォルダーを列挙できません: " + ec.message(), ec.value()));
+    for (; iterator != end; iterator.increment(ec)) {
+        if (ec) return Result<std::vector<fs::path>>::Failure(MakeError(ErrorCode::IoError, "レジストリ用バックアップフォルダーの列挙中に失敗しました: " + ec.message(), ec.value()));
+        const fs::path entry_path = iterator->path();
+        const std::string name = entry_path.filename().u8string();
+        const bool is_hive = IsRegistryHiveEntryName(name);
+        if (!is_hive) {
+            if (reject_other_entries) {
+                return Result<std::vector<fs::path>>::Failure(MakeError(ErrorCode::UnsafePath, "レジストリバックアップに許可されない項目があります: " + entry_path.u8string()));
+            }
+            continue;
+        }
+        if (!folded_names.insert(LowerAscii(name)).second) {
+            return Result<std::vector<fs::path>>::Failure(MakeError(ErrorCode::UnsafePath, "Windows互換で同名となるRegHive項目が複数あります: " + name));
+        }
+        if (HasReparsePoint(entry_path)) {
+            return Result<std::vector<fs::path>>::Failure(MakeError(ErrorCode::UnsafePath, "RegHive項目のsymlink/reparse pointは拒否しました: " + entry_path.u8string()));
+        }
+        std::error_code status_ec;
+        const auto status = fs::symlink_status(entry_path, status_ec);
+        if (status_ec || !fs::is_regular_file(status)) {
+            return Result<std::vector<fs::path>>::Failure(MakeError(ErrorCode::UnsafePath, "RegHive項目は通常ファイルである必要があります: " + entry_path.u8string(), status_ec.value()));
+        }
+        const std::uintmax_t file_size = fs::file_size(entry_path, status_ec);
+        if (status_ec) return Result<std::vector<fs::path>>::Failure(MakeError(ErrorCode::IoError, "RegHive項目のサイズを確認できません: " + entry_path.u8string(), status_ec.value()));
+        if (file_size > max_bytes || static_cast<std::uint64_t>(file_size) > max_bytes - total_bytes) {
+            return Result<std::vector<fs::path>>::Failure(MakeError(ErrorCode::LimitExceeded, "RegHive一式が設定したサイズ上限を超えます"));
+        }
+        total_bytes += static_cast<std::uint64_t>(file_size);
+        files.push_back(entry_path);
+    }
+    if (ec) return Result<std::vector<fs::path>>::Failure(MakeError(ErrorCode::IoError, "レジストリ用バックアップフォルダーの列挙中に失敗しました: " + ec.message(), ec.value()));
+    std::sort(files.begin(), files.end(), [](const fs::path& a, const fs::path& b) {
+        return LowerAscii(a.filename().u8string()) < LowerAscii(b.filename().u8string());
+    });
+    return Result<std::vector<fs::path>>::Success(std::move(files));
+}
+
+bool IsAlreadyExistsError(const std::error_code& ec) {
+    if (ec == std::errc::file_exists) return true;
+#ifdef _WIN32
+    return ec == std::error_code(ERROR_ALREADY_EXISTS, std::system_category()) ||
+           ec == std::error_code(ERROR_FILE_EXISTS, std::system_category());
+#else
+    return false;
+#endif
+}
+
+bool MoveWithRetry(const fs::path& from, const fs::path& to,
+                   std::chrono::steady_clock::time_point deadline, std::error_code& ec) {
+    do {
+        if (AtomicRenameNoReplace(from, to, ec)) return true;
+        if (IsAlreadyExistsError(ec)) return false;
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    } while (true);
+}
+
+std::string RegistryBackupPrefix(const fs::path& box_directory) {
+    return box_directory.filename().u8string() + ".sbxbak-registry";
+}
+
+Result<void> CheckRegistryMaintenancePreconditions(const RegistryMaintenanceOptions& options) {
+    if (!options.confirm_all_box_processes_stopped || !options.confirm_registry_hives_unloaded) {
+        return Result<void>::Failure(MakeError(
+            ErrorCode::RestorePreconditionFailed,
+            "適用前にボックス内の全プロセス停止とRegHive/RegHive.LOG*のアンロードを確認してください"));
+    }
+    if (options.max_registry_bytes == 0 || options.minimum_free_space_bytes == 0) {
+        return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "レジストリのサイズ上限と空き容量下限は正数で指定してください"));
+    }
+    return Result<void>::Success();
+}
+
+Result<void> CheckMinimumFreeSpace(const fs::path& parent, std::uint64_t minimum_bytes) {
+    std::error_code ec;
+    const auto space = fs::space(parent, ec);
+    if (ec) return Result<void>::Failure(MakeError(ErrorCode::IoError, "バックアップ先の空き容量を確認できません: " + ec.message(), ec.value()));
+    if (space.available < minimum_bytes) {
+        return Result<void>::Failure(MakeError(ErrorCode::InsufficientSpace, "バックアップ先の空き容量が最低予約量を下回っています"));
+    }
+    return Result<void>::Success();
+}
+
+Result<void> CheckRegistryBackupGenerationLimit(const fs::path& box_directory,
+                                                 std::uint32_t max_generations) {
+    if (max_generations == 0) {
+        return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "バックアップ世代上限は1以上にしてください"));
+    }
+    const fs::path parent = box_directory.parent_path();
+    const std::string prefix = RegistryBackupPrefix(box_directory);
+    std::uint32_t count = 0;
+    std::error_code ec;
+    fs::directory_iterator iterator(parent, ec);
+    const fs::directory_iterator end;
+    if (ec) return Result<void>::Failure(MakeError(ErrorCode::IoError, "バックアップ世代を列挙できません: " + ec.message(), ec.value()));
+    for (; iterator != end; iterator.increment(ec)) {
+        if (ec) return Result<void>::Failure(MakeError(ErrorCode::IoError, "バックアップ世代の列挙中に失敗しました: " + ec.message(), ec.value()));
+        const fs::path entry = iterator->path();
+        const std::string name = entry.filename().u8string();
+        if (LowerAscii(name).rfind(LowerAscii(prefix), 0) != 0) continue;
+        if (HasReparsePoint(entry)) {
+            return Result<void>::Failure(MakeError(ErrorCode::UnsafePath, "既存のレジストリバックアップ候補がsymlink/reparse pointです: " + entry.u8string()));
+        }
+        std::error_code status_ec;
+        const auto status = fs::symlink_status(entry, status_ec);
+        if (status_ec || !fs::is_directory(status)) {
+            return Result<void>::Failure(MakeError(ErrorCode::UnsafePath, "既存のレジストリバックアップ候補が通常のディレクトリではありません: " + entry.u8string(), status_ec.value()));
+        }
+        if (count == std::numeric_limits<std::uint32_t>::max()) {
+            return Result<void>::Failure(MakeError(ErrorCode::LimitExceeded, "レジストリバックアップ世代数が上限を超えています"));
+        }
+        ++count;
+    }
+    if (ec) return Result<void>::Failure(MakeError(ErrorCode::IoError, "バックアップ世代の列挙中に失敗しました: " + ec.message(), ec.value()));
+    if (count >= max_generations) {
+        return Result<void>::Failure(MakeError(ErrorCode::LimitExceeded, "レジストリバックアップ世代上限に達しました。既存世代を手動整理してください"));
+    }
+    return Result<void>::Success();
 }
 
 bool IsAllowedEntryPath(const std::string& path, bool is_directory) {
@@ -1679,6 +1874,10 @@ void SetTierARestoreTestFaultMaskForTesting(std::uint32_t mask) noexcept {
 void SetTierARestoreTestArchiveReplacementForTesting(const std::string& replacement_path) {
     g_tier_a_test_archive_replacement = replacement_path;
 }
+
+void SetRegistryMaintenanceTestFaultMaskForTesting(std::uint32_t mask) noexcept {
+    g_registry_maintenance_test_fault_mask.store(mask, std::memory_order_relaxed);
+}
 #endif
 
 Result<void> PackDirectory(const std::string& source_directory,
@@ -2170,6 +2369,199 @@ Result<TierARestoreSummary> RestoreTierAFromArchive(
     summary.archive_entries = verified.value.entries.size();
     summary.box_payload_bytes = box_payload_bytes;
     return Result<TierARestoreSummary>::Success(std::move(summary));
+}
+
+Result<RegistryMaintenanceSummary> ResetRegistryOnly(
+    const std::string& box_directory,
+    const RegistryMaintenanceOptions& options) {
+    const auto preconditions = CheckRegistryMaintenancePreconditions(options);
+    if (!preconditions.ok) return Result<RegistryMaintenanceSummary>::Failure(preconditions.error);
+
+    auto safe_root = ValidateExistingDirectoryPath(box_directory, "FileRootPath");
+    if (!safe_root.ok) return Result<RegistryMaintenanceSummary>::Failure(safe_root.error);
+    const fs::path root = safe_root.value;
+
+    std::uint64_t registry_bytes = 0;
+    auto hive_files = EnumerateRegistryHiveFiles(root, false, options.max_registry_bytes, registry_bytes);
+    if (!hive_files.ok) return Result<RegistryMaintenanceSummary>::Failure(hive_files.error);
+    if (hive_files.value.empty()) {
+        return Result<RegistryMaintenanceSummary>::Success(RegistryMaintenanceSummary{});
+    }
+    if (hive_files.value.size() > std::numeric_limits<std::uint32_t>::max()) {
+        return Result<RegistryMaintenanceSummary>::Failure(MakeError(ErrorCode::LimitExceeded, "RegHive項目数が上限を超えます"));
+    }
+
+    const fs::path parent = root.parent_path();
+    auto free_space = CheckMinimumFreeSpace(parent, options.minimum_free_space_bytes);
+    if (!free_space.ok) return Result<RegistryMaintenanceSummary>::Failure(free_space.error);
+    auto generation_limit = CheckRegistryBackupGenerationLimit(root, options.max_backup_generations);
+    if (!generation_limit.ok) return Result<RegistryMaintenanceSummary>::Failure(generation_limit.error);
+
+    fs::path backup;
+    std::error_code ec;
+    bool backup_created = false;
+    for (unsigned attempt = 0; attempt < 32; ++attempt) {
+        backup = parent / fs::u8path(RegistryBackupPrefix(root) + RandomSuffix());
+        if (CreatePrivateDirectory(backup, ec)) {
+            backup_created = true;
+            break;
+        }
+        if (!IsAlreadyExistsError(ec)) {
+            return Result<RegistryMaintenanceSummary>::Failure(MakeError(ErrorCode::IoError, "レジストリバックアップ用ディレクトリを作成できません: " + ec.message(), ec.value()));
+        }
+    }
+    if (!backup_created) {
+        return Result<RegistryMaintenanceSummary>::Failure(MakeError(ErrorCode::IoError, "一意なレジストリバックアップ名を確保できません"));
+    }
+
+    std::vector<std::pair<fs::path, fs::path>> moved;
+    moved.reserve(hive_files.value.size());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(options.max_wait_ms);
+    std::string failure;
+    std::int64_t failure_code = 0;
+    for (const auto& source : hive_files.value) {
+#if defined(SBXSTATE_ENABLE_TEST_HOOKS)
+        if (moved.size() == 1 && ConsumeRegistryMaintenanceTestFault(RegistryMaintenanceTestFault::FailSecondMove)) {
+            failure = "テスト用の二件目移動失敗を注入しました";
+            failure_code = std::make_error_code(std::errc::io_error).value();
+            break;
+        }
+#endif
+        if (HasReparsePoint(root) || HasReparsePoint(source) || HasReparsePoint(backup)) {
+            failure = "移動直前にFileRootPath、RegHive項目、またはバックアップ先がreparse pointへ変化しました";
+            break;
+        }
+        const fs::path destination = backup / source.filename();
+        if (!MoveWithRetry(source, destination, deadline, ec)) {
+            failure = "RegHive項目をバックアップへ移動できません: " + source.u8string() + ": " + ec.message();
+            failure_code = ec.value();
+            break;
+        }
+        moved.emplace_back(source, destination);
+    }
+
+    if (!failure.empty()) {
+        bool rollback_ok = true;
+        std::string rollback_errors;
+        const auto rollback_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(options.max_wait_ms);
+        for (auto item = moved.rbegin(); item != moved.rend(); ++item) {
+            std::error_code rollback_ec;
+            if (!MoveWithRetry(item->second, item->first, rollback_deadline, rollback_ec)) {
+                rollback_ok = false;
+                rollback_errors += "; rollback=" + item->second.u8string() + " -> " + item->first.u8string() + ": " + rollback_ec.message();
+            }
+        }
+        std::error_code cleanup_ec;
+        if (rollback_ok) fs::remove(backup, cleanup_ec);
+        const std::string retained = (!rollback_ok || cleanup_ec)
+            ? "; 回復用バックアップを保持: " + backup.u8string() + (cleanup_ec ? "; cleanup=" + cleanup_ec.message() : std::string{})
+            : std::string{};
+        return Result<RegistryMaintenanceSummary>::Failure(MakeError(
+            ErrorCode::IoError, failure + rollback_errors + retained, failure_code));
+    }
+
+    RegistryMaintenanceSummary summary;
+    summary.files_processed = static_cast<std::uint32_t>(moved.size());
+    summary.bytes_processed = registry_bytes;
+    summary.backup_directory = backup.u8string();
+    return Result<RegistryMaintenanceSummary>::Success(std::move(summary));
+}
+
+Result<RegistryMaintenanceSummary> RestoreRegistryOnlyBackup(
+    const std::string& box_directory,
+    const std::string& backup_directory,
+    const RegistryMaintenanceOptions& options) {
+    const auto preconditions = CheckRegistryMaintenancePreconditions(options);
+    if (!preconditions.ok) return Result<RegistryMaintenanceSummary>::Failure(preconditions.error);
+
+    auto safe_root = ValidateExistingDirectoryPath(box_directory, "FileRootPath");
+    if (!safe_root.ok) return Result<RegistryMaintenanceSummary>::Failure(safe_root.error);
+    auto safe_backup = ValidateExistingDirectoryPath(backup_directory, "レジストリバックアップ");
+    if (!safe_backup.ok) return Result<RegistryMaintenanceSummary>::Failure(safe_backup.error);
+    const fs::path root = safe_root.value;
+    const fs::path backup = safe_backup.value;
+    if (root.parent_path() != backup.parent_path() ||
+        LowerAscii(backup.filename().u8string()).rfind(LowerAscii(RegistryBackupPrefix(root)), 0) != 0) {
+        return Result<RegistryMaintenanceSummary>::Failure(MakeError(
+            ErrorCode::UnsafePath, "復旧元は対象FileRootPathの直下にある対応済み.sbxbak-registry-*ディレクトリに限られます"));
+    }
+
+    std::uint64_t registry_bytes = 0;
+    auto hive_files = EnumerateRegistryHiveFiles(backup, true, options.max_registry_bytes, registry_bytes);
+    if (!hive_files.ok) return Result<RegistryMaintenanceSummary>::Failure(hive_files.error);
+    if (hive_files.value.empty()) {
+        return Result<RegistryMaintenanceSummary>::Failure(MakeError(ErrorCode::InvalidArgument, "復旧元にRegHiveまたはRegHive.LOG*がありません"));
+    }
+    if (hive_files.value.size() > std::numeric_limits<std::uint32_t>::max()) {
+        return Result<RegistryMaintenanceSummary>::Failure(MakeError(ErrorCode::LimitExceeded, "RegHive項目数が上限を超えます"));
+    }
+
+    std::uint64_t existing_bytes = 0;
+    auto existing_hives = EnumerateRegistryHiveFiles(root, false, options.max_registry_bytes, existing_bytes);
+    if (!existing_hives.ok) return Result<RegistryMaintenanceSummary>::Failure(existing_hives.error);
+    if (!existing_hives.value.empty()) {
+        return Result<RegistryMaintenanceSummary>::Failure(MakeError(
+            ErrorCode::DestinationExists, "復旧先にRegHive/RegHive.LOG*が存在するため上書きせず中止しました"));
+    }
+
+    auto free_space = CheckMinimumFreeSpace(root.parent_path(), options.minimum_free_space_bytes);
+    if (!free_space.ok) return Result<RegistryMaintenanceSummary>::Failure(free_space.error);
+
+    std::vector<std::pair<fs::path, fs::path>> moved;
+    moved.reserve(hive_files.value.size());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(options.max_wait_ms);
+    std::error_code ec;
+    std::string failure;
+    std::int64_t failure_code = 0;
+    for (const auto& source : hive_files.value) {
+#if defined(SBXSTATE_ENABLE_TEST_HOOKS)
+        if (moved.size() == 1 && ConsumeRegistryMaintenanceTestFault(RegistryMaintenanceTestFault::FailSecondMove)) {
+            failure = "テスト用の二件目移動失敗を注入しました";
+            failure_code = std::make_error_code(std::errc::io_error).value();
+            break;
+        }
+#endif
+        if (HasReparsePoint(root) || HasReparsePoint(backup) || HasReparsePoint(source)) {
+            failure = "移動直前にFileRootPath、バックアップ、またはRegHive項目がreparse pointへ変化しました";
+            break;
+        }
+        const fs::path destination = root / source.filename();
+        if (!MoveWithRetry(source, destination, deadline, ec)) {
+            failure = "RegHive項目をFileRootPathへ戻せません: " + source.u8string() + ": " + ec.message();
+            failure_code = ec.value();
+            break;
+        }
+        moved.emplace_back(source, destination);
+    }
+
+    if (!failure.empty()) {
+        bool rollback_ok = true;
+        std::string rollback_errors;
+        const auto rollback_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(options.max_wait_ms);
+        for (auto item = moved.rbegin(); item != moved.rend(); ++item) {
+            std::error_code rollback_ec;
+            if (!MoveWithRetry(item->second, item->first, rollback_deadline, rollback_ec)) {
+                rollback_ok = false;
+                rollback_errors += "; rollback=" + item->second.u8string() + " -> " + item->first.u8string() + ": " + rollback_ec.message();
+            }
+        }
+        const std::string retained = rollback_ok
+            ? std::string{}
+            : "; 回復用バックアップを保持: " + backup.u8string();
+        return Result<RegistryMaintenanceSummary>::Failure(MakeError(ErrorCode::IoError, failure + rollback_errors + retained, failure_code));
+    }
+
+    RegistryMaintenanceSummary summary;
+    summary.files_processed = static_cast<std::uint32_t>(moved.size());
+    summary.bytes_processed = registry_bytes;
+    summary.backup_directory = backup.u8string();
+    std::error_code cleanup_ec;
+    if (!fs::remove(backup, cleanup_ec)) {
+        summary.warning = cleanup_ec
+            ? "RegHiveは復旧しましたが空のバックアップディレクトリを削除できません: " + backup.u8string() + "; cleanup=" + cleanup_ec.message()
+            : "RegHiveは復旧しましたがバックアップディレクトリが空ではありません: " + backup.u8string();
+    }
+    return Result<RegistryMaintenanceSummary>::Success(std::move(summary));
 }
 
 const char* ErrorCodeName(ErrorCode code) noexcept {

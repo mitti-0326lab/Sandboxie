@@ -144,6 +144,29 @@ jobs:
           $backup = Get-ChildItem -LiteralPath $restoreParent -Directory -Filter "TestBox.sbxbak*" | Select-Object -First 1
           if ($null -eq $backup) { throw "Tier A restore did not create its automatic .sbxbak" }
           if ([System.IO.File]::ReadAllText((Join-Path $backup.FullName "old-state.txt")) -ne "preserve this old state") { throw "Automatic .sbxbak did not preserve the previous box" }
+          # SBXSTATE: Exercise registry-only maintenance only on a disposable dummy tree.
+          $registryParent = Join-Path $root "registry-parent"
+          $registryBox = Join-Path $registryParent "RegistryBox"
+          New-Item -ItemType Directory -Force $registryBox | Out-Null
+          [System.IO.File]::WriteAllText((Join-Path $registryBox "RegHive"), "dummy-hive", [System.Text.UTF8Encoding]::new($false))
+          [System.IO.File]::WriteAllText((Join-Path $registryBox "RegHive.LOG1"), "dummy-log", [System.Text.UTF8Encoding]::new($false))
+          [System.IO.File]::WriteAllText((Join-Path $registryBox "FilePaths.dat"), "must-remain", [System.Text.UTF8Encoding]::new($false))
+          & $exe reset-registry-only $registryBox --apply --confirm-processes-stopped --confirm-registry-unloaded --max-backups 1 --max-wait-ms 0
+          if ($LASTEXITCODE -ne 0) { throw "Registry Only reset failed with exit code $LASTEXITCODE" }
+          $registryBackup = Get-ChildItem -LiteralPath $registryParent -Directory -Filter "RegistryBox.sbxbak-registry*" | Select-Object -First 1
+          if ($null -eq $registryBackup) { throw "Registry Only reset did not create a private backup" }
+          if (Test-Path -LiteralPath (Join-Path $registryBox "RegHive")) { throw "Registry Only reset left RegHive in the box" }
+          if ([System.IO.File]::ReadAllText((Join-Path $registryBox "FilePaths.dat")) -ne "must-remain") { throw "Registry Only reset changed an unrelated file" }
+          [System.IO.File]::WriteAllText((Join-Path $registryBox "RegHive"), "new-hive", [System.Text.UTF8Encoding]::new($false))
+          & $exe reset-registry-only $registryBox --apply --confirm-processes-stopped --confirm-registry-unloaded --max-backups 1 --max-wait-ms 0
+          if ($LASTEXITCODE -eq 0) { throw "Registry Only generation limit was not enforced" }
+          if ([System.IO.File]::ReadAllText((Join-Path $registryBox "RegHive")) -ne "new-hive") { throw "Generation-limit refusal changed RegHive" }
+          Remove-Item -LiteralPath (Join-Path $registryBox "RegHive")
+          & $exe restore-registry-backup $registryBox $registryBackup.FullName --apply --confirm-processes-stopped --confirm-registry-unloaded --max-wait-ms 0
+          if ($LASTEXITCODE -ne 0) { throw "Registry backup restore failed with exit code $LASTEXITCODE" }
+          if ([System.IO.File]::ReadAllText((Join-Path $registryBox "RegHive")) -ne "dummy-hive") { throw "Registry backup did not restore the original hive" }
+          if ([System.IO.File]::ReadAllText((Join-Path $registryBox "RegHive.LOG1")) -ne "dummy-log") { throw "Registry backup did not restore the original log" }
+          if ([System.IO.File]::ReadAllText((Join-Path $registryBox "FilePaths.dat")) -ne "must-remain") { throw "Registry backup restore changed an unrelated file" }
       - name: Collect CLI
         shell: pwsh
         run: |

@@ -4,7 +4,7 @@
 
 `SbxState`は、Sandboxieに依存しないC++17のアーカイブ基盤です。停止済みのテスト用ボックス内容をZstandard圧縮された`.sbxstate`として保存し、SHA-256と形式を検証してから、**新規の空き先**へ展開できます。ベースライン用の`.sbxbase`も同じコンテナで作れます。Windowsには、同一ユーザー・同一セッションの指定プロセスからコミット済み`MEM_PRIVATE`、書き込み可能な`MEM_IMAGE`、コミット済み`MEM_MAPPED`の内容、ネイティブ形式のスレッド`CONTEXT`、ロード済みモジュール一覧を保存する試作を追加しました。完全にゼロのページは対応ファイルシステムでスパース化します。予約`MEM_PRIVATE`と読み取り専用`MEM_IMAGE`は分類・配置情報のみです。`MEM_MAPPED`はバイト列を取得しますが共有関係を維持せず、保存データは復元できません。
 
-現在の実装はCLIのみです。Tier Aのディレクトリ差し替えはプロトタイプとして存在しますが、Sandboxieのプロセス停止・`RegHive`アンロード確認、設定からの`FileRootPath`取得、SandMan連携はありません。停止・アンロードの確認フラグは呼び出し側の申告にすぎないため、復元CLIは使い捨てテストフォルダーだけに使用してください。メモリ取得はプロセスを一時停止してページを読み取るため、機密情報を含む可能性があり、取得後の復元もできません。
+現在の実装はCLIのみです。Tier Aのディレクトリ差し替えとRegistry Onlyのファイル退避・復旧はプロトタイプで、Sandboxieのプロセス停止・`RegHive`アンロード確認、設定からの`FileRootPath`取得、SandMan連携はありません。停止・アンロードの確認フラグは呼び出し側の申告にすぎません。`restore-tier-a`、`reset-registry-only`、`restore-registry-backup`は、使い捨てテストフォルダーだけに使用してください。Registry Onlyは`RegHive`と`RegHive.LOG*`だけを兄弟の非公開バックアップへ原子的に移動し、他のボックスファイルを変更しません。バックアップ世代は自動削除しません。メモリ取得はプロセスを一時停止してページを読み取るため、機密情報を含む可能性があり、取得後の復元もできません。
 
 ## ビルド
 
@@ -29,11 +29,13 @@ Linux ReleaseビルドとCTest（1/1）は通過済みで、Tier Aの暗黙親�
 ## CLI
 
 ```text
-SbxState pack <box-dir> <output.sbxstate|output.sbxbase> [--baseline] [--box-name NAME] [--app-name NAME] [--target-json FILE] [--memory-snapshot DIR]
-SbxState verify <archive>
-SbxState extract <archive> <new-destination-dir>
-SbxState restore-tier-a <archive> <existing-test-box-dir> --apply --confirm-processes-stopped --confirm-registry-unloaded
-SbxState capture-memory <pid> <new-snapshot-dir> --acknowledge-sensitive-data
+  SbxState pack <box-dir> <output.sbxstate|output.sbxbase> [--baseline] [--box-name NAME] [--app-name NAME] [--target-json FILE] [--memory-snapshot DIR]
+  SbxState verify <archive>
+  SbxState extract <archive> <new-destination-dir>
+  SbxState restore-tier-a <archive> <existing-test-box-dir> --apply --confirm-processes-stopped --confirm-registry-unloaded
+  SbxState reset-registry-only <test-box-dir> --apply --confirm-processes-stopped --confirm-registry-unloaded [--max-backups N] [--max-wait-ms N]
+  SbxState restore-registry-backup <test-box-dir> <backup-dir> --apply --confirm-processes-stopped --confirm-registry-unloaded [--max-wait-ms N]
+  SbxState capture-memory <pid> <new-snapshot-dir> --acknowledge-sensitive-data
 ```
 
 `pack`は入力フォルダーを`box/`配下へ格納し、`manifest.json`と`target.json`を付けます。`--target-json`にはEXE、引数、作業ディレクトリ、環境変数などのJSONを指定できます。`--baseline`を使う場合は`.sbxbase`として作成します。
@@ -50,8 +52,10 @@ Windowsの`capture-memory`は、指定PIDのプロセスを一時停止し、コ
 
 `extract`はアーカイブ全体（`manifest.json`、`target.json`、`box/`）を新しい場所へ展開します。Tier Aの`restore-tier-a`は検証済みの`box/`を所有者専用の一時ステージへ展開し、旧ディレクトリを同じ親の`.sbxbak-*`に退避してからステージを原子的に公開します。公開後、Windowsでは`SetNamedSecurityInfoW`で旧ルートのDACLと保護状態を適用し、継承可能なACEを復元済みの子へ伝播します。Linuxでは旧ルートのPOSIX rwx権限を適用します。適用失敗時はロールバックを試みます。`memory/`は適用せず、対象プロセスも起動しません。ファイル単位のACL、NTFS代替データストリーム、ハードリンク、タイムスタンプ、属性、POSIXの所有者・グループ・ACLは保存しません。これはSandboxie統合前のプロトタイプで、実際の`FileRootPath`へは使わないでください。CLIはパストラバーサル、Windows禁止名・ASCII/Unicode大小文字衝突、symlink/reparse point、不可能なファイル階層を拒否し、サイズ・件数に上限を設けています。
 
+`reset-registry-only`は、確認フラグに加えて既存バックアップ世代数（既定上限20）とファイルサイズ・空き容量を検査し、`RegHive`と大小文字を無視した`RegHive.LOG*`だけを`<box>.sbxbak-registry*`へ移動します。ファイルは削除せず、上限到達時も既存世代を自動削除しません。失敗時は移動済みのファイルを戻し、戻せない場合はバックアップ位置をエラーに残します。`restore-registry-backup`は同じ兄弟ディレクトリにあるバックアップだけを受け付け、復旧先に同名レジストリファイルがある場合は上書きせず拒否します。これはファイルシステム上の試作であり、実際のハイブのアンロード状態やSandboxieサービスのロック解除を確認できません。
+
 ## 未実装・次のゲート
 
-SandManの右クリックUI、プロセス追跡、box内Agent、Sandboxie連携した実ボックス復元、ベースライン巻き戻し、Registry Only初期化、直前バックアップの世代管理は未実装です。現在のTier Aは独立CLIの差し替えプロトタイプに限られ、停止・Hiveアンロードの実測、Sandboxie設定の`FileRootPath`連携、Windows実機確認は未完了です。Windows CI [run 46457657450](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46457657450)では新DACL方式のx86/x64 Build・CTest・Probe・CLI smoke testが成功しましたが、これは実ボックス・Windows実機の動作保証ではありません。Tier Aの失敗注入はLinuxでのみ確認しています。Windows向けASLR計測ツールとT1/T2/T3テスト対象は追加しましたが、x86/x64実機の各20回測定は未実施です。メモリ取得はスナップショット試作に限られ、ハンドル復元、XSTATE/WoW64ネイティブ側コンテキスト、配置照合とメモリ／スレッド復元は未実装です。mapped共有性も維持されません。G1〜G4は未検証で、仕様書の全要素が揃うまでは作業を完了扱いにしません。
+SandManの右クリックUI、プロセス追跡、box内Agent、Sandboxie連携した実ボックス操作、ベースライン世代保存・巻き戻し、直前の全体バックアップ管理は未実装です。Registry Onlyのファイル退避・復旧APIは追加しましたが、CLI試作のみで実ボックスへは使用できません。現在のTier Aは独立CLIの差し替えプロトタイプに限られ、停止・Hiveアンロードの実測、Sandboxie設定の`FileRootPath`連携、Windows実機確認は未完了です。Windows CI [run 46457657450](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46457657450)では新DACL方式のx86/x64 Build・CTest・Probe・CLI smoke testが成功しましたが、これは実ボックス・Windows実機の動作保証ではありません。Tier Aの失敗注入はLinuxでのみ確認しています。Windows向けASLR計測ツールとT1/T2/T3テスト対象は追加しましたが、x86/x64実機の各20回測定は未実施です。メモリ取得はスナップショット試作に限られ、ハンドル復元、XSTATE/WoW64ネイティブ側コンテキスト、配置照合とメモリ／スレッド復元は未実装です。mapped共有性も維持されません。G1〜G4は未検証で、仕様書の全要素が揃うまでは作業を完了扱いにしません。
 
-作業根拠は[実装調査](ANALYSIS.md)、判断・未検証事項は[DECISIONS.md](DECISIONS.md)、Windowsでの手動手順は[Step 1](USER_TEST_STEP1.md)と[ASLRスパイク](USER_TEST_STEP2_SPIKE.md)を参照してください。上流の公式リリースは[Sandboxie-PlusのGitHub Releases](https://github.com/sandboxie-plus/Sandboxie/releases)で確認できます。
+作業根拠は[実装調査](ANALYSIS.md)、判断・未検証事項は[DECISIONS.md](DECISIONS.md)、Windowsでの手動手順は[Step 1](USER_TEST_STEP1.md)、[ASLRスパイク](USER_TEST_STEP2_SPIKE.md)、[Step 4 Registry Only試験](USER_TEST_STEP4.md)を参照してください。上流の公式リリースは[Sandboxie-PlusのGitHub Releases](https://github.com/sandboxie-plus/Sandboxie/releases)で確認できます。

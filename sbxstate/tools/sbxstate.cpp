@@ -33,11 +33,14 @@ void PrintUsage() {
         "  SbxState verify <archive>\n"
         "  SbxState extract <archive> <new-destination-dir>\n"
         "  SbxState restore-tier-a <archive> <box-dir> --apply --confirm-processes-stopped --confirm-registry-unloaded\n"
+        "  SbxState reset-registry-only <box-dir> --apply --confirm-processes-stopped --confirm-registry-unloaded [--max-backups N] [--max-wait-ms N]\n"
+        "  SbxState restore-registry-backup <box-dir> <backup-dir> --apply --confirm-processes-stopped --confirm-registry-unloaded [--max-wait-ms N]\n"
         "  SbxState capture-memory <pid> <new-snapshot-dir> --acknowledge-sensitive-data\n\n"
         "Extract refuses to replace an existing destination. It writes to a sibling staging directory,\n"
         "validates checksums, then atomically renames the complete result into place.\n"
         "Tier A restore is a prototype: only box/ is applied and the old directory is retained as .sbxbak.\n"
         "The process-stop/hive-unload switches are caller attestations, not Sandboxie checks; use test folders only.\n"
+        "Registry-only reset moves RegHive and RegHive.LOG* to a private sibling backup; it does not check Sandboxie state.\n"
         "Per-file ACLs, alternate streams, hardlinks, timestamps, and file attributes are not archived.\n";
     std::cout << "Memory capture is experimental, contains sensitive process data, and is not restorable.\n";
 }
@@ -165,6 +168,87 @@ int RestoreTierA(const std::vector<std::string>& args) {
     return 0;
 }
 
+bool ParseUint32Option(const std::string& text, std::uint32_t& value) {
+    if (text.empty()) return false;
+    const char* begin = text.data();
+    const char* end = begin + text.size();
+    const auto parsed = std::from_chars(begin, end, value, 10);
+    return parsed.ec == std::errc{} && parsed.ptr == end;
+}
+
+int ResetRegistryOnlyCommand(const std::vector<std::string>& args) {
+    if (args.size() < 6 || args[3] != "--apply" ||
+        args[4] != "--confirm-processes-stopped" || args[5] != "--confirm-registry-unloaded") {
+        PrintUsage();
+        return 2;
+    }
+    sbxstate::RegistryMaintenanceOptions options;
+    for (std::size_t i = 6; i < args.size(); ++i) {
+        if ((args[i] == "--max-backups" || args[i] == "--max-wait-ms") && i + 1 < args.size()) {
+            const std::string option = args[i];
+            std::uint32_t value = 0;
+            if (!ParseUint32Option(args[++i], value)) {
+                std::cerr << "Invalid numeric option value.\n";
+                return 2;
+            }
+            if (option == "--max-backups") options.max_backup_generations = value;
+            else options.max_wait_ms = value;
+        } else {
+            std::cerr << "Unknown or incomplete option: " << args[i] << '\n';
+            return 2;
+        }
+    }
+    options.confirm_all_box_processes_stopped = true;
+    options.confirm_registry_hives_unloaded = true;
+    Log("reset registry-only started box=" + args[2]);
+    const auto result = sbxstate::ResetRegistryOnly(args[2], options);
+    if (!result.ok) { PrintError(result.error); return 1; }
+    if (result.value.files_processed == 0) {
+        std::cout << "No RegHive or RegHive.LOG* files were found; nothing changed.\n";
+    } else {
+        std::cout << "Registry files moved to backup: " << result.value.backup_directory
+                  << " (files=" << result.value.files_processed << ", bytes=" << result.value.bytes_processed << ")\n";
+    }
+    Log("reset registry-only completed files=" + std::to_string(result.value.files_processed) +
+        " bytes=" + std::to_string(result.value.bytes_processed) +
+        " backup=" + (result.value.backup_directory.empty() ? "none" : result.value.backup_directory));
+    return 0;
+}
+
+int RestoreRegistryBackupCommand(const std::vector<std::string>& args) {
+    if (args.size() < 7 || args[4] != "--apply" ||
+        args[5] != "--confirm-processes-stopped" || args[6] != "--confirm-registry-unloaded") {
+        PrintUsage();
+        return 2;
+    }
+    sbxstate::RegistryMaintenanceOptions options;
+    for (std::size_t i = 7; i < args.size(); ++i) {
+        if (args[i] == "--max-wait-ms" && i + 1 < args.size()) {
+            if (!ParseUint32Option(args[++i], options.max_wait_ms)) {
+                std::cerr << "Invalid numeric option value.\n";
+                return 2;
+            }
+        } else {
+            std::cerr << "Unknown or incomplete option: " << args[i] << '\n';
+            return 2;
+        }
+    }
+    options.confirm_all_box_processes_stopped = true;
+    options.confirm_registry_hives_unloaded = true;
+    Log("restore registry backup started box=" + args[2] + " backup=" + args[3]);
+    const auto result = sbxstate::RestoreRegistryOnlyBackup(args[2], args[3], options);
+    if (!result.ok) { PrintError(result.error); return 1; }
+    std::cout << "Registry backup restored (files=" << result.value.files_processed
+              << ", bytes=" << result.value.bytes_processed << ").\n";
+    if (!result.value.warning.empty()) {
+        std::cerr << "Warning: " << result.value.warning << '\n';
+        Log("warning " + result.value.warning);
+    }
+    Log("restore registry backup completed files=" + std::to_string(result.value.files_processed) +
+        " bytes=" + std::to_string(result.value.bytes_processed));
+    return 0;
+}
+
 #ifdef _WIN32
 bool IsSameUserAndSession(HANDLE process) {
     HANDLE current_token = nullptr;
@@ -275,6 +359,8 @@ int Run(const std::vector<std::string>& args) {
     if (command == "verify") return Verify(args);
     if (command == "extract") return Extract(args);
     if (command == "restore-tier-a") return RestoreTierA(args);
+    if (command == "reset-registry-only") return ResetRegistryOnlyCommand(args);
+    if (command == "restore-registry-backup") return RestoreRegistryBackupCommand(args);
     if (command == "capture-memory") return CaptureMemory(args);
     std::cerr << "Unknown command: " << command << '\n';
     PrintUsage();

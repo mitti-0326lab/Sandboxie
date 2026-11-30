@@ -574,6 +574,114 @@ int main() {
     Check(!corrupt_tier_a.ok && ReadText(tier_a_box / "drive" / "C" / "Users" / "Test" / "state.txt") == before_corrupt_restore,
           "corrupt archive is rejected before changing the live box tree");
 
+    const fs::path registry_parent = root / "registry-maintenance-parent";
+    const fs::path registry_box = registry_parent / "RegistryBox";
+    fs::create_directories(registry_box, ec);
+    Check(!ec && WriteText(registry_box / "RegHive", "registry-hive-data") &&
+          WriteText(registry_box / "RegHive.LOG1", "registry-log-one") &&
+          WriteText(registry_box / "reghive.log2", "registry-log-two") &&
+          WriteText(registry_box / "FilePaths.dat", "must-remain"),
+          "create Registry Only fixture with hive, logs, and unrelated box data");
+    sbxstate::RegistryMaintenanceOptions registry_options;
+    auto unconfirmed_registry_reset = sbxstate::ResetRegistryOnly(registry_box.u8string(), registry_options);
+    Check(!unconfirmed_registry_reset.ok && unconfirmed_registry_reset.error.code == sbxstate::ErrorCode::RestorePreconditionFailed &&
+          fs::exists(registry_box / "RegHive"), "Registry Only reset requires process-stop and hive-unload confirmations");
+
+    registry_options.confirm_all_box_processes_stopped = true;
+    registry_options.confirm_registry_hives_unloaded = true;
+    registry_options.minimum_free_space_bytes = 1;
+    registry_options.max_wait_ms = 0;
+    const fs::path registry_failure_box = registry_parent / "RegistryFailureBox";
+    fs::create_directories(registry_failure_box, ec);
+    Check(!ec && WriteText(registry_failure_box / "RegHive", "rollback-hive") &&
+          WriteText(registry_failure_box / "RegHive.LOG1", "rollback-log"),
+          "create partial registry-move failure fixture");
+    sbxstate::SetRegistryMaintenanceTestFaultMaskForTesting(
+        static_cast<std::uint32_t>(sbxstate::RegistryMaintenanceTestFault::FailSecondMove));
+    auto injected_registry_move_failure = sbxstate::ResetRegistryOnly(registry_failure_box.u8string(), registry_options);
+    sbxstate::SetRegistryMaintenanceTestFaultMaskForTesting(0);
+    Check(!injected_registry_move_failure.ok &&
+          ReadText(registry_failure_box / "RegHive") == "rollback-hive" &&
+          ReadText(registry_failure_box / "RegHive.LOG1") == "rollback-log" &&
+          !HasPathWithPrefix(registry_parent, "RegistryFailureBox.sbxbak-registry"),
+          "partial Registry Only failure rolls moved files back and removes the empty backup");
+    auto registry_reset = sbxstate::ResetRegistryOnly(registry_box.u8string(), registry_options);
+    Check(registry_reset.ok && registry_reset.value.files_processed == 3 &&
+          !registry_reset.value.backup_directory.empty(),
+          registry_reset.ok ? "Registry Only reset backs up RegHive and all LOG* files" : "Registry Only reset: " + registry_reset.error.message);
+    if (registry_reset.ok) {
+        const fs::path registry_backup = fs::u8path(registry_reset.value.backup_directory);
+        Check(!fs::exists(registry_box / "RegHive") && !fs::exists(registry_box / "RegHive.LOG1") &&
+              !fs::exists(registry_box / "reghive.log2") && ReadText(registry_box / "FilePaths.dat") == "must-remain",
+              "Registry Only reset removes only hive/log entries and preserves unrelated box files");
+        Check(ReadText(registry_backup / "RegHive") == "registry-hive-data" &&
+              ReadText(registry_backup / "RegHive.LOG1") == "registry-log-one" &&
+              ReadText(registry_backup / "reghive.log2") == "registry-log-two",
+              "Registry Only backup preserves original hive and log bytes");
+
+        Check(WriteText(registry_box / "RegHive", "new-hive-must-not-be-overwritten"),
+              "create conflicting hive before recovery test");
+        auto conflicting_registry_restore = sbxstate::RestoreRegistryOnlyBackup(
+            registry_box.u8string(), registry_backup.u8string(), registry_options);
+        Check(!conflicting_registry_restore.ok && conflicting_registry_restore.error.code == sbxstate::ErrorCode::DestinationExists &&
+              ReadText(registry_box / "RegHive") == "new-hive-must-not-be-overwritten",
+              "registry recovery refuses to overwrite an existing hive");
+        fs::remove(registry_box / "RegHive", ec);
+
+        Check(WriteText(registry_box / "RegHive", "new-hive-for-generation-limit"),
+              "prepare registry backup generation-limit test");
+        registry_options.max_backup_generations = 1;
+        auto capped_registry_reset = sbxstate::ResetRegistryOnly(registry_box.u8string(), registry_options);
+        Check(!capped_registry_reset.ok && capped_registry_reset.error.code == sbxstate::ErrorCode::LimitExceeded &&
+              ReadText(registry_box / "RegHive") == "new-hive-for-generation-limit",
+              "registry backup generation cap refuses a reset without deleting the current hive");
+        fs::remove(registry_box / "RegHive", ec);
+
+        auto registry_recovery = sbxstate::RestoreRegistryOnlyBackup(
+            registry_box.u8string(), registry_backup.u8string(), registry_options);
+        Check(registry_recovery.ok && registry_recovery.value.files_processed == 3,
+              registry_recovery.ok ? "Registry Only backup restores the original hive set" : "registry recovery: " + registry_recovery.error.message);
+        Check(ReadText(registry_box / "RegHive") == "registry-hive-data" &&
+              ReadText(registry_box / "RegHive.LOG1") == "registry-log-one" &&
+              ReadText(registry_box / "reghive.log2") == "registry-log-two" &&
+              ReadText(registry_box / "FilePaths.dat") == "must-remain" && !fs::exists(registry_backup),
+              "registry recovery restores exact hive data, leaves other files, and consumes the backup directory");
+    }
+
+#if !defined(_WIN32) && defined(__unix__)
+    const fs::path registry_root_target = registry_parent / "RegistryRootTarget";
+    const fs::path registry_root_link = registry_parent / "RegistryRootLink";
+    fs::create_directories(registry_root_target, ec);
+    Check(!ec && WriteText(registry_root_target / "RegHive", "must-stay-in-real-root"),
+          "create target box for root-path symlink refusal test");
+    std::error_code registry_root_link_ec;
+    fs::create_directory_symlink(registry_root_target, registry_root_link, registry_root_link_ec);
+    if (!registry_root_link_ec) {
+        auto registry_root_reparse_reset = sbxstate::ResetRegistryOnly(registry_root_link.u8string(), registry_options);
+        Check(!registry_root_reparse_reset.ok && registry_root_reparse_reset.error.code == sbxstate::ErrorCode::UnsafePath &&
+              ReadText(registry_root_target / "RegHive") == "must-stay-in-real-root",
+              "Registry Only reset rejects a symlink FileRootPath without changing its target");
+    } else {
+        std::cout << "[SKIP] registry root symlink test unavailable on this host\n";
+    }
+
+    const fs::path registry_link_box = registry_parent / "RegistryLinkBox";
+    fs::create_directories(registry_link_box, ec);
+    const fs::path external_hive_target = registry_parent / "external-hive-target";
+    Check(WriteText(external_hive_target, "outside-root"), "create external target for registry reparse test");
+    std::error_code registry_link_ec;
+    fs::create_symlink(external_hive_target, registry_link_box / "RegHive.LOG1", registry_link_ec);
+    if (!registry_link_ec) {
+        auto registry_reparse_reset = sbxstate::ResetRegistryOnly(registry_link_box.u8string(), registry_options);
+        Check(!registry_reparse_reset.ok && registry_reparse_reset.error.code == sbxstate::ErrorCode::UnsafePath &&
+              fs::is_symlink(fs::symlink_status(registry_link_box / "RegHive.LOG1")) &&
+              ReadText(external_hive_target) == "outside-root",
+              "Registry Only reset rejects a reparse-point hive without touching its external target");
+    } else {
+        std::cout << "[SKIP] registry symlink test unavailable on this host\n";
+    }
+#endif
+
 #if !defined(_WIN32) && defined(__unix__)
     const fs::path tier_a_link = root / "tier-a-parent-link";
     std::error_code tier_a_link_ec;

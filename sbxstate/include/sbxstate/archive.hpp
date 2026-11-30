@@ -118,6 +118,10 @@ enum class TierARestoreTestFault : std::uint32_t {
 };
 void SetTierARestoreTestFaultMaskForTesting(std::uint32_t mask) noexcept;
 void SetTierARestoreTestArchiveReplacementForTesting(const std::string& replacement_path);
+enum class RegistryMaintenanceTestFault : std::uint32_t {
+    FailSecondMove = 1u << 0
+};
+void SetRegistryMaintenanceTestFaultMaskForTesting(std::uint32_t mask) noexcept;
 #endif
 
 struct TierARestoreSummary {
@@ -126,6 +130,23 @@ struct TierARestoreSummary {
     std::string backup_directory;
     std::uint64_t archive_entries{0};
     std::uint64_t box_payload_bytes{0};
+};
+
+struct RegistryMaintenanceOptions {
+    // These are caller attestations only; this library cannot inspect Sandboxie state.
+    bool confirm_all_box_processes_stopped{false};
+    bool confirm_registry_hives_unloaded{false};
+    std::uint32_t max_backup_generations{20};
+    std::uint32_t max_wait_ms{5000};
+    std::uint64_t max_registry_bytes{1ULL << 40};
+    std::uint64_t minimum_free_space_bytes{1ULL << 20};
+};
+
+struct RegistryMaintenanceSummary {
+    std::uint32_t files_processed{0};
+    std::uint64_t bytes_processed{0};
+    std::string backup_directory;
+    std::string warning;
 };
 
 struct ArchiveEntryInfo {
@@ -173,6 +194,20 @@ Result<TierARestoreSummary> RestoreTierAFromArchive(
     const std::string& archive_file,
     const std::string& destination_box_directory,
     const TierARestoreOptions& options = {});
+
+// Moves only RegHive and RegHive.LOG* files to a private sibling .sbxbak-registry-* directory.
+// The operation never traverses symlinks/reparse points and never deletes backup generations.
+// Sandboxie process termination and hive unload are caller attestations, not verified here.
+Result<RegistryMaintenanceSummary> ResetRegistryOnly(
+    const std::string& box_directory,
+    const RegistryMaintenanceOptions& options = {});
+
+// Restores one registry backup into an empty RegHive/RegHive.LOG* set. Existing registry files
+// are never overwritten. The backup must be a direct sibling produced by ResetRegistryOnly.
+Result<RegistryMaintenanceSummary> RestoreRegistryOnlyBackup(
+    const std::string& box_directory,
+    const std::string& backup_directory,
+    const RegistryMaintenanceOptions& options = {});
 
 const char* ErrorCodeName(ErrorCode code) noexcept;
 
