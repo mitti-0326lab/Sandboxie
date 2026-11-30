@@ -1310,11 +1310,15 @@ Result<ArchiveInfo> ProcessArchive(const fs::path& archive_path,
         bool output_open = false;
         if (materialize_entry) {
             output_path = *staging_directory;
+            std::string materialized_path = path;
+            if (materialize_box_only) {
+                materialized_path = path == "box" ? std::string{} : path.substr(4);
+            }
             std::size_t start = 0;
-            while (start < path.size()) {
-                const std::size_t slash = path.find('/', start);
-                const std::size_t stop = (slash == std::string::npos) ? path.size() : slash;
-                output_path /= fs::u8path(path.substr(start, stop - start));
+            while (start < materialized_path.size()) {
+                const std::size_t slash = materialized_path.find('/', start);
+                const std::size_t stop = (slash == std::string::npos) ? materialized_path.size() : slash;
+                output_path /= fs::u8path(materialized_path.substr(start, stop - start));
                 if (slash == std::string::npos) break;
                 start = slash + 1;
             }
@@ -1925,7 +1929,9 @@ Result<TierARestoreSummary> RestoreTierAFromArchive(
         fs::remove_all(staging, cleanup_ec);
         return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::IntegrityError, "検証後にアーカイブが差し替わったか内容が変化しました。復元を中止しました"));
     }
-    const fs::path staged_box = staging / "box";
+    // Tier A maps archive box/ directly onto the protected staging root so its
+    // root security descriptor is the one atomically published at destination.
+    const fs::path staged_box = staging;
     if (!fs::is_directory(staged_box, ec) || ec || HasReparsePoint(staged_box)) {
         std::error_code cleanup_ec;
         fs::remove_all(staging, cleanup_ec);
@@ -1952,7 +1958,7 @@ Result<TierARestoreSummary> RestoreTierAFromArchive(
         }
     }
 
-    if (!AtomicRenameNoReplace(staged_box, destination, ec)) {
+    if (!AtomicRenameNoReplace(staging, destination, ec)) {
         const std::error_code publish_ec = ec;
         if (previous_box_backed_up) {
             std::error_code rollback_ec;
@@ -1974,8 +1980,6 @@ Result<TierARestoreSummary> RestoreTierAFromArchive(
             publish_ec.value()));
     }
 
-    std::error_code cleanup_ec;
-    fs::remove_all(staging, cleanup_ec);
     TierARestoreSummary summary;
     summary.kind = verified.value.kind;
     summary.previous_box_backed_up = previous_box_backed_up;

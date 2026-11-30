@@ -87,6 +87,17 @@ jobs:
           $boxDir = Join-Path $restoreParent "TestBox"
           New-Item -ItemType Directory -Force $boxDir | Out-Null
           $aclSections = [System.Security.AccessControl.AccessControlSections]::Access
+          $boxAcl = Get-Acl -LiteralPath $boxDir
+          $boxAcl.SetAccessRuleProtection($true, $true)
+          $rootOnlySid = [System.Security.Principal.SecurityIdentifier]::new("S-1-5-21-1111111111-2222222222-3333333333-4444")
+          $rootOnlyRule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+            $rootOnlySid,
+            [System.Security.AccessControl.FileSystemRights]::ReadPermissions,
+            [System.Security.AccessControl.InheritanceFlags]::None,
+            [System.Security.AccessControl.PropagationFlags]::None,
+            [System.Security.AccessControl.AccessControlType]::Allow)
+          [void]$boxAcl.AddAccessRule($rootOnlyRule)
+          Set-Acl -LiteralPath $boxDir -AclObject $boxAcl
           $originalDacl = (Get-Acl -LiteralPath $boxDir).GetSecurityDescriptorSddlForm($aclSections)
           $oldMarker = Join-Path $boxDir "old-state.txt"
           [System.IO.File]::WriteAllText($oldMarker, "preserve this old state", [System.Text.UTF8Encoding]::new($false))

@@ -48,7 +48,7 @@ Windowsの`capture-memory`は、指定PIDのプロセスを一時停止し、コ
 
 実ボックスから保存する前に、Sandboxieの既存操作でボックス内プロセスを終了し、サービスがレジストリハイブをアンロードしたことを確認してください。このCLIはその状態を確認できません。ライブの`RegHive`や使用中のファイルを直接パックしないでください。packはファイルシステムsnapshotではないため、処理中に他プロセスが入力フォルダーを書き換えない状態にしてください。
 
-`extract`はアーカイブ全体（`manifest.json`、`target.json`、`box/`）を新しい場所へ展開します。Tier Aの`restore-tier-a`はアーカイブ全体を検証したうえで`box/`だけを既存のテストフォルダーに差し替え、旧ディレクトリを同じ親の`.sbxbak-*`に保持し、公開失敗時はロールバックを試みます。`memory/`は適用せず、対象プロセスも起動しません。ルートのDACL（Windows）またはPOSIXのrwx権限を引き継ぎますが、ファイル単位のACL、NTFS代替データストリーム、ハードリンク、タイムスタンプ、属性、POSIXの所有者・グループ・ACLは保存しません。これはSandboxie統合前のプロトタイプで、実際の`FileRootPath`へは使わないでください。CLIはパストラバーサル、Windows禁止名・ASCII/Unicode大小文字衝突、symlink/reparse point、不可能なファイル階層を拒否し、サイズ・件数に上限を設けています。
+`extract`はアーカイブ全体（`manifest.json`、`target.json`、`box/`）を新しい場所へ展開します。Tier Aの`restore-tier-a`はアーカイブ全体を検証したうえで`box/`だけを既存のテストフォルダーに差し替え、旧ディレクトリを同じ親の`.sbxbak-*`に保持し、公開失敗時はロールバックを試みます。`memory/`は適用せず、対象プロセスも起動しません。既存ルートのDACL（Windows）またはPOSIXのrwx権限を新しいツリーのルートに適用し、そのステージルート自体を公開します。ファイル単位のACL、NTFS代替データストリーム、ハードリンク、タイムスタンプ、属性、POSIXの所有者・グループ・ACLは保存しません。これはSandboxie統合前のプロトタイプで、実際の`FileRootPath`へは使わないでください。CLIはパストラバーサル、Windows禁止名・ASCII/Unicode大小文字衝突、symlink/reparse point、不可能なファイル階層を拒否し、サイズ・件数に上限を設けています。
 
 ## 未実装・次のゲート
 
