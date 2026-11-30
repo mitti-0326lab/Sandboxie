@@ -9,6 +9,8 @@
 #endif
 #include <windows.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -44,6 +46,17 @@ bool WriteText(const fs::path& path, const std::string& value) {
     std::ofstream output(path, std::ios::binary);
     output.write(value.data(), static_cast<std::streamsize>(value.size()));
     return static_cast<bool>(output);
+}
+
+bool HasAllZeroPageBlob(const fs::path& root, std::uint64_t page_size) {
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file(ec) || ec || it->file_size(ec) != page_size || ec) continue;
+        const std::string bytes = ReadText(it->path());
+        if (bytes.size() == page_size && std::all_of(bytes.begin(), bytes.end(),
+                [](unsigned char value) { return value == 0; })) return true;
+    }
+    return false;
 }
 
 bool IsUnsupportedWow64Capture() {
@@ -175,6 +188,20 @@ int wmain(int argc, wchar_t** argv) {
                     std::to_string(page_info.dwPageSize) + "}]";
                 Check(metadata.find(unreadable_page_range) != std::string::npos,
                       "metadata records exact unreadable page offset and size");
+                const std::string zero_page_range =
+                    "\"zero_ranges\":[{\"offset\":0,\"size\":" +
+                    std::to_string(page_info.dwPageSize) + "}]";
+                Check(metadata.find(zero_page_range) != std::string::npos,
+                      "metadata records the dedicated fully readable zero page");
+                Check(metadata.find("\"sparse_file\":true") != std::string::npos ||
+                          metadata.find("\"sparse_file\":false") != std::string::npos,
+                      "metadata records whether the filesystem supports sparse region files");
+                const bool sparse_supported = metadata.find("\"sparse_file\":true") != std::string::npos;
+                Check(sparse_supported ? capture.value.zero_bytes_omitted >= page_info.dwPageSize
+                                       : capture.value.zero_bytes_omitted == 0,
+                      "capture summary counts zero bytes omitted from sparse files");
+                Check(HasAllZeroPageBlob(snapshot_path / L"regions", page_info.dwPageSize),
+                      "sparse capture retains the zero page as a logical all-zero region blob");
 
                 const fs::path box_source = root / L"memory-archive-box";
                 fs::create_directory(box_source, ec);
@@ -229,6 +256,8 @@ int wmain(int argc, wchar_t** argv) {
                               ".sbxstate preserves writable image-memory marker through extract");
                         Check(archived_mapped_marker_found,
                               ".sbxstate preserves mapped-memory marker through extract");
+                        Check(HasAllZeroPageBlob(extracted_memory / L"regions", page_info.dwPageSize),
+                              ".sbxstate preserves logical zero-page bytes through extract");
                     }
                 }
             }

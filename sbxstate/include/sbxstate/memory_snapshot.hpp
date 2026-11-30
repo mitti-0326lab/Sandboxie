@@ -35,6 +35,7 @@ struct MemorySnapshotSummary {
     std::uint64_t writable_image_bytes{0};
     std::uint64_t mapped_bytes{0};
     std::uint64_t bytes_saved{0};
+    std::uint64_t zero_bytes_omitted{0};
     std::uint64_t bytes_skipped{0};
     std::uint64_t system_bytes_excluded{0};
     bool capture_complete{false};
@@ -45,9 +46,11 @@ struct MemorySnapshotSummary {
 
 // Captures committed MEM_PRIVATE, writable MEM_IMAGE, and committed MEM_MAPPED bytes
 // from a process that the caller has already opened with query/read/suspend rights.
-// Mapped-section sharing is not preserved. The API rejects the current process, suspends
-// the target during capture, resumes it before publishing, and writes to a new,
-// owner-protected directory atomically. It does not restore a process.
+// Mapped-section sharing is not preserved. Fully readable zero pages are recorded in
+// metadata and left as sparse holes when the destination filesystem supports sparse files.
+// The API rejects the current process, suspends the target during capture, resumes it
+// before publishing, and writes to a new, owner-protected directory atomically. It does
+// not restore a process.
 Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
     HANDLE process,
     const std::string& destination_directory,

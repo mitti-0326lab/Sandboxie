@@ -166,6 +166,7 @@ int wmain(int argc, wchar_t** argv) {
     void* marker_allocation = nullptr;
     void* unreadable_allocation = nullptr;
     void* reserved_allocation = nullptr;
+    void* zero_allocation = nullptr;
     HANDLE mapped_section = nullptr;
     void* mapped_allocation = nullptr;
     if (allocate_memory_marker) {
@@ -199,6 +200,16 @@ int wmain(int argc, wchar_t** argv) {
         mapped_allocation = MapViewOfFile(mapped_section, FILE_MAP_ALL_ACCESS, 0, 0, 4096);
         if (mapped_allocation == nullptr) {
             std::wcerr << L"Could not map the memory capture test section.\n";
+            CloseHandle(mapped_section);
+            VirtualFree(reserved_allocation, 0, MEM_RELEASE);
+            VirtualFree(unreadable_allocation, 0, MEM_RELEASE);
+            VirtualFree(marker_allocation, 0, MEM_RELEASE);
+            return 1;
+        }
+        zero_allocation = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (zero_allocation == nullptr) {
+            std::wcerr << L"Could not allocate the zero-page capture fixture.\n";
+            UnmapViewOfFile(mapped_allocation);
             CloseHandle(mapped_section);
             VirtualFree(reserved_allocation, 0, MEM_RELEASE);
             VirtualFree(unreadable_allocation, 0, MEM_RELEASE);
@@ -239,6 +250,7 @@ int wmain(int argc, wchar_t** argv) {
     if (marker_allocation != nullptr) VirtualFree(marker_allocation, 0, MEM_RELEASE);
     if (unreadable_allocation != nullptr) VirtualFree(unreadable_allocation, 0, MEM_RELEASE);
     if (reserved_allocation != nullptr) VirtualFree(reserved_allocation, 0, MEM_RELEASE);
+    if (zero_allocation != nullptr) VirtualFree(zero_allocation, 0, MEM_RELEASE);
     if (mapped_allocation != nullptr) UnmapViewOfFile(mapped_allocation);
     if (mapped_section != nullptr) CloseHandle(mapped_section);
     return 0;

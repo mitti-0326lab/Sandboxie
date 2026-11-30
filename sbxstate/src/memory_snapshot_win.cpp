@@ -5,6 +5,7 @@
 #include <tlhelp32.h>
 #include <winternl.h>
 #include <sddl.h>
+#include <winioctl.h>
 
 #include <algorithm>
 #include <array>
@@ -93,7 +94,10 @@ struct RegionRecord {
     std::string image_path;
     std::uint32_t image_timestamp{0};
     std::uint32_t size_of_image{0};
+    bool sparse_file{false};
     std::vector<ByteRange> unreadable_ranges;
+    std::vector<ByteRange> excluded_ranges;
+    std::vector<ByteRange> zero_ranges;
 };
 
 const char* MemoryStateName(DWORD state) {
@@ -151,6 +155,18 @@ void AddUnreadableRange(RegionRecord& region, std::uint64_t offset, std::uint64_
         }
     }
     region.unreadable_ranges.push_back(ByteRange{offset, size});
+}
+
+void AddRange(std::vector<ByteRange>& ranges, std::uint64_t offset, std::uint64_t size) {
+    if (size == 0) return;
+    if (!ranges.empty()) {
+        ByteRange& previous = ranges.back();
+        if (previous.offset + previous.size == offset) {
+            previous.size += size;
+            return;
+        }
+    }
+    ranges.push_back(ByteRange{offset, size});
 }
 
 std::string HexAddress(ULONG_PTR value) {
@@ -279,6 +295,76 @@ public:
 
 private:
     fs::path path_;
+};
+
+class RegionDataWriter {
+public:
+    RegionDataWriter() = default;
+    RegionDataWriter(const RegionDataWriter&) = delete;
+    RegionDataWriter& operator=(const RegionDataWriter&) = delete;
+    ~RegionDataWriter() { if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_); }
+
+    bool Open(const fs::path& path) {
+        handle_ = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE) {
+            error_ = GetLastError();
+            return false;
+        }
+        DWORD returned = 0;
+        sparse_ = DeviceIoControl(handle_, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0,
+                                  &returned, nullptr) != FALSE;
+        return true;
+    }
+
+    bool is_sparse() const noexcept { return sparse_; }
+    DWORD error() const noexcept { return error_; }
+
+    bool WriteAt(std::uint64_t offset, const char* bytes, std::uint32_t size) {
+        LARGE_INTEGER position{};
+        position.QuadPart = static_cast<LONGLONG>(offset);
+        if (!SetFilePointerEx(handle_, position, nullptr, FILE_BEGIN)) {
+            error_ = GetLastError();
+            return false;
+        }
+        std::uint32_t written_total = 0;
+        while (written_total < size) {
+            DWORD written = 0;
+            const DWORD request = size - written_total;
+            if (!WriteFile(handle_, bytes + written_total, request, &written, nullptr) || written == 0) {
+                error_ = GetLastError();
+                if (error_ == ERROR_SUCCESS) error_ = ERROR_WRITE_FAULT;
+                return false;
+            }
+            written_total += written;
+        }
+        return true;
+    }
+
+    bool Finish(std::uint64_t logical_size) {
+        LARGE_INTEGER position{};
+        position.QuadPart = static_cast<LONGLONG>(logical_size);
+        if (!SetFilePointerEx(handle_, position, nullptr, FILE_BEGIN) || !SetEndOfFile(handle_)) {
+            error_ = GetLastError();
+            return false;
+        }
+        if (!FlushFileBuffers(handle_)) {
+            error_ = GetLastError();
+            return false;
+        }
+        const HANDLE handle = handle_;
+        handle_ = INVALID_HANDLE_VALUE;
+        if (!CloseHandle(handle)) {
+            error_ = GetLastError();
+            return false;
+        }
+        return true;
+    }
+
+private:
+    HANDLE handle_{INVALID_HANDLE_VALUE};
+    DWORD error_{ERROR_SUCCESS};
+    bool sparse_{false};
 };
 
 bool GetArchitecture(HANDLE process, std::string& architecture, ErrorInfo& error) {
@@ -574,6 +660,7 @@ std::string BuildMetadata(const MemorySnapshotSummary& summary,
         << ",\"writable_image_bytes\":" << summary.writable_image_bytes
         << ",\"mapped_bytes\":" << summary.mapped_bytes
         << ",\"bytes_saved\":" << summary.bytes_saved
+        << ",\"zero_bytes_omitted\":" << summary.zero_bytes_omitted
         << ",\"bytes_skipped\":" << summary.bytes_skipped
         << ",\"system_bytes_excluded\":" << summary.system_bytes_excluded << "},\n"
         << "  \"excluded_system_ranges\":[";
@@ -616,10 +703,23 @@ std::string BuildMetadata(const MemorySnapshotSummary& summary,
         out << ",\"saved_bytes\":" << region.saved_bytes
             << ",\"skipped_bytes\":" << region.skipped_bytes
             << ",\"excluded_bytes\":" << region.excluded_bytes
+            << ",\"sparse_file\":" << (region.sparse_file ? "true" : "false")
             << ",\"unreadable_ranges\":[";
         for (std::size_t range_index = 0; range_index < region.unreadable_ranges.size(); ++range_index) {
             if (range_index != 0) out << ',';
             const ByteRange& range = region.unreadable_ranges[range_index];
+            out << "{\"offset\":" << range.offset << ",\"size\":" << range.size << "}";
+        }
+        out << "],\"excluded_ranges\":[";
+        for (std::size_t range_index = 0; range_index < region.excluded_ranges.size(); ++range_index) {
+            if (range_index != 0) out << ',';
+            const ByteRange& range = region.excluded_ranges[range_index];
+            out << "{\"offset\":" << range.offset << ",\"size\":" << range.size << "}";
+        }
+        out << "],\"zero_ranges\":[";
+        for (std::size_t range_index = 0; range_index < region.zero_ranges.size(); ++range_index) {
+            if (range_index != 0) out << ',';
+            const ByteRange& range = region.zero_ranges[range_index];
             out << "{\"offset\":" << range.offset << ",\"size\":" << range.size << "}";
         }
         out << "]}";
@@ -805,12 +905,14 @@ Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
                 std::ostringstream filename;
                 filename << "regions/region-" << std::setfill('0') << std::setw(6) << summary.payload_regions << ".bin";
                 record.file = filename.str();
-                std::ofstream data(staging / fs::u8path(record.file), std::ios::binary | std::ios::trunc);
-                if (!data) {
+                RegionDataWriter data;
+                if (!data.Open(staging / fs::u8path(record.file))) {
                     const std::string resume_error = resume_with_error();
                     fs::remove_all(staging, ec);
-                    return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError, "メモリ領域ファイルを作成できません" + resume_error));
+                    return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError,
+                        "メモリ領域ファイルを作成できません" + resume_error, data.error()));
                 }
+                record.sparse_file = data.is_sparse();
                 std::uint64_t offset = 0;
                 const DWORD base_protect = info.Protect & 0xffU;
                 const bool inaccessible = (info.Protect & PAGE_GUARD) != 0 || base_protect == PAGE_NOACCESS;
@@ -823,6 +925,7 @@ Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
                     if (excluded_page) {
                         record.excluded_bytes += amount;
                         summary.system_bytes_excluded += amount;
+                        AddRange(record.excluded_ranges, offset, amount);
                     } else if (inaccessible) {
                         record.skipped_bytes += amount;
                         summary.bytes_skipped += amount;
@@ -843,27 +946,32 @@ Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
                         if (readable < amount) std::fill(page.begin() + static_cast<std::ptrdiff_t>(readable),
                                                          page.begin() + amount, 0);
                     }
-                    data.write(reinterpret_cast<const char*>(page.data()), static_cast<std::streamsize>(amount));
-                    if (!data) {
-                        data.close();
+                    const bool fully_readable = !excluded_page && !inaccessible && readable == amount;
+                    const bool all_zero = fully_readable && std::all_of(page.begin(),
+                        page.begin() + static_cast<std::ptrdiff_t>(amount),
+                        [](std::uint8_t value) { return value == 0; });
+                    if (all_zero) {
+                        AddRange(record.zero_ranges, offset, amount);
+                        if (record.sparse_file) summary.zero_bytes_omitted += amount;
+                    }
+                    const bool write_page = !data.is_sparse() ||
+                        (!excluded_page && !inaccessible && readable != 0 && !all_zero);
+                    const std::uint32_t write_size = data.is_sparse()
+                        ? static_cast<std::uint32_t>(readable) : amount;
+                    if (write_page && write_size != 0 && !data.WriteAt(offset,
+                            reinterpret_cast<const char*>(page.data()), write_size)) {
                         const std::string resume_error = resume_with_error();
                         fs::remove_all(staging, ec);
-                        return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError, "取得したメモリページを書き込めません" + resume_error));
+                        return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError,
+                            "取得したメモリページを書き込めません" + resume_error, data.error()));
                     }
                     offset += amount;
                 }
-                data.flush();
-                if (!data) {
-                    data.close();
+                if (!data.Finish(record.size)) {
                     const std::string resume_error = resume_with_error();
                     fs::remove_all(staging, ec);
-                    return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError, "メモリ領域ファイルをflushできません" + resume_error));
-                }
-                data.close();
-                if (!data) {
-                    const std::string resume_error = resume_with_error();
-                    fs::remove_all(staging, ec);
-                    return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError, "メモリ領域ファイルをcloseできません" + resume_error));
+                    return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError,
+                        "メモリ領域ファイルをflush／closeできません" + resume_error, data.error()));
                 }
                 ++summary.payload_regions;
                 summary.captured_region_bytes += info.RegionSize;
