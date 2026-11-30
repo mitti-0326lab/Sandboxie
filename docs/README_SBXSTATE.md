@@ -24,7 +24,7 @@ cmake --build build/sbxstate
 ctest --test-dir build/sbxstate --output-on-failure
 ```
 
-Linux ReleaseビルドとCTest（1/1）は通過済みで、Tier Aの暗黙親ディレクトリ、アーカイブ差し替え、公開／ロールバック／cleanup失敗注入も含みます。メモリ取得試作のx64回帰試験は[run 46447049512](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46447049512)で成功し、private／書き込み可能image／mappedのマーカー、ゼロページ、スレッド`CONTEXT`、`modules.json`、`handles.json`、ハンドル上限拒否、アーカイブ往復を検証しました。Tier Aを含む最新Windows x86/x64 [run 46457657450](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46457657450)はBuild・CTest・Probe・CLI smoke testが成功し、元ルート`D:PAI`の一致、子ファイルへの継承ACE、非継承ACEの非伝播を確認しました。x86 CIはx64 Windows上のWoW64取得を安全に拒否する経路の試験であり、ネイティブx86 Windowsでの取得ではありません。いずれのCIもSandboxie実機・SandMan統合を示すものではありません。
+Linux ReleaseビルドとCTest（1/1）は通過済みで、Tier Aの暗黙親ディレクトリ、アーカイブ差し替え、公開／ロールバック／cleanup失敗注入、Registry Onlyの対象限定・rollback・symlink拒否を含みます。メモリ取得試作のx64回帰試験は[run 46447049512](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46447049512)で成功し、private／書き込み可能image／mappedのマーカー、ゼロページ、スレッド`CONTEXT`、`modules.json`、`handles.json`、ハンドル上限拒否、アーカイブ往復を検証しました。Tier Aを含むWindows x86/x64 [run 46457657450](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46457657450)はDACL継承検証まで成功し、最新[run 46461428431](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46461428431)ではx86/x64双方のBuild・CTest・Probe・CLI smoke testと、破棄可能なダミーフォルダーでのRegistry Only退避・世代上限・復旧往復が成功しました。x86 CIはx64 Windows上のWoW64取得を安全に拒否する経路の試験であり、ネイティブx86 Windowsでの取得ではありません。いずれのCIもSandboxie実機・SandMan統合を示すものではありません。
 
 ## CLI
 
