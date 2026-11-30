@@ -24,7 +24,7 @@ cmake --build build/sbxstate
 ctest --test-dir build/sbxstate --output-on-failure
 ```
 
-Linux ReleaseビルドとCTest（1/1）、合成メモリデータのCLI pack→verify→extract往復は通過済みです。Windows x86/x64のConfigure、Build、CTest、Probe自己試験、CLI smoke testは[最新のGitHub Actions run 46442810440](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46442810440)で成功しました。x64メモリ試験ではprivate／書き込み可能image／mappedの既知マーカー、ゼロページ、スレッド`CONTEXT`、独立した`modules.json`と、それらを含む`.sbxstate`往復を検証します。mapped共有関係が保持されない記録も確認します。PE配置メタデータの検証は[run 46438612850](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46438612850)、ASLR JSON v2の全モジュール一覧検証は[run 46436169680](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46436169680)で成功済みです。x86 CIはx64 Windows上のWoW64取得を安全に拒否する経路を検証しており、ネイティブx86 Windowsでの取得試験ではありません。CI結果はSandboxie内の権限・Windows実機・SandMan統合の動作を示すものではありません。
+Linux ReleaseビルドとCTest（1/1）、合成メモリデータのCLI pack→verify→extract往復は通過済みです。Windows x86/x64のConfigure、Build、CTest、Probe自己試験、CLI smoke testは[最新のGitHub Actions run 46447049512](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46447049512)で成功しました。x64メモリ試験ではprivate／書き込み可能image／mappedの既知マーカー、ゼロページ、スレッド`CONTEXT`、`modules.json`、`handles.json`の既知ファイル名と位置7、ハンドル上限拒否、および全データの`.sbxstate`往復を検証します。mapped共有関係が保持されない記録も確認します。PE配置メタデータの検証は[run 46438612850](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46438612850)、ASLR JSON v2の全モジュール一覧検証は[run 46436169680](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46436169680)で成功済みです。x86 CIはx64 Windows上のWoW64取得を安全に拒否する経路を検証しており、ネイティブx86 Windowsでの取得試験ではありません。CI結果はSandboxie内の権限・Windows実機・SandMan統合の動作を示すものではありません。
 
 ## CLI
 
@@ -51,6 +51,6 @@ Windowsの`capture-memory`は、指定PIDのプロセスを一時停止し、コ
 
 ## 未実装・次のゲート
 
-SandManの右クリックUI、プロセス追跡、box内Agent、実ボックス復元、ベースライン巻き戻し、Registry Only初期化、直前バックアップ、`.sbxbak`世代管理は未実装です。Windows向けASLR計測ツールとT1/T2/T3テスト対象は追加しましたが、x86/x64実機の各20回測定は未実施です。メモリ取得はスパースゼロページ・標準スレッドコンテキスト・全ロード済みモジュール一覧と、型・名前・File位置を含むベストエフォートの`handles.json`までを記録します（既定4096件、システム表256 MiB、1ハンドル1秒・全体30秒の経過時間予算）。同期NTシステム表照会自体は強制中断できず、返ってきた時点で予算超過を検出します。停止しない照会ワーカーが出た場合は、そのプロセス内で以後のハンドル取得を無効にしてワーカーが累積しないようにします。初版のWindows x86/x64 CIは[run 46446079788](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46446079788)で成功しましたが、タイムアウト修正後の再CIは未実施です。ハンドル復元、XSTATE/WoW64ネイティブ側コンテキスト、配置照合と復元は未実装です。mapped共有性も維持されません。G1〜G4は未検証です。製品レベルの凍結・復元とは扱わないでください。
+SandManの右クリックUI、プロセス追跡、box内Agent、実ボックス復元、ベースライン巻き戻し、Registry Only初期化、直前バックアップ、`.sbxbak`世代管理は未実装です。Windows向けASLR計測ツールとT1/T2/T3テスト対象は追加しましたが、x86/x64実機の各20回測定は未実施です。メモリ取得はスパースゼロページ・標準スレッドコンテキスト・全ロード済みモジュール一覧と、型・名前・File位置を含むベストエフォートの`handles.json`までを記録します（既定4096件、システム表256 MiB、1ハンドル1秒・全体30秒の経過時間予算）。同期NTシステム表照会自体は強制中断できず、返ってきた時点で予算超過を検出します。停止しない照会ワーカーが出た場合は、そのプロセス内で以後のハンドル取得を無効にしてワーカーが累積しないようにします。最新のWindows x86/x64 CI [run 46447049512](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46447049512)ではタイムアウト修正後もBuild・CTest・Probe・CLI smoke testが成功し、x64 CTestで既知File名／位置7、アーカイブ往復、件数上限を検証しました。ハンドル復元、XSTATE/WoW64ネイティブ側コンテキスト、配置照合と復元は未実装です。mapped共有性も維持されません。G1〜G4は未検証です。製品レベルの凍結・復元とは扱わないでください。
 
 作業根拠は[実装調査](ANALYSIS.md)、判断・未検証事項は[DECISIONS.md](DECISIONS.md)、Windowsでの手動手順は[Step 1](USER_TEST_STEP1.md)と[ASLRスパイク](USER_TEST_STEP2_SPIKE.md)を参照してください。上流の公式リリースは[Sandboxie-PlusのGitHub Releases](https://github.com/sandboxie-plus/Sandboxie/releases)で確認できます。
