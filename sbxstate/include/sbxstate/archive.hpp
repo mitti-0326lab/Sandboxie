@@ -17,7 +17,9 @@ enum class ErrorCode {
     UnsafePath,
     DestinationExists,
     LimitExceeded,
-    InvalidArchive
+    InvalidArchive,
+    RestorePreconditionFailed,
+    InsufficientSpace
 };
 
 struct ErrorInfo {
@@ -98,6 +100,22 @@ struct VerifyOptions {
     std::uint64_t max_target_bytes{kDefaultMaxTargetBytes};
 };
 
+struct TierARestoreOptions {
+    // These are explicit caller attestations. The library cannot stop Sandboxie
+    // processes or prove that the RegHive has been unloaded.
+    bool confirm_all_box_processes_stopped{false};
+    bool confirm_registry_hives_unloaded{false};
+    VerifyOptions verification{};
+};
+
+struct TierARestoreSummary {
+    ArchiveKind kind{ArchiveKind::State};
+    bool previous_box_backed_up{false};
+    std::string backup_directory;
+    std::uint64_t archive_entries{0};
+    std::uint64_t box_payload_bytes{0};
+};
+
 struct ArchiveEntryInfo {
     std::string path;
     std::uint64_t size{0};
@@ -127,6 +145,22 @@ Result<ArchiveInfo> VerifyArchive(const std::string& archive_file,
 Result<void> ExtractArchive(const std::string& archive_file,
                             const std::string& destination_directory,
                             const VerifyOptions& options = {});
+
+// Applies only the verified box/ tree; memory/, target.json, and other metadata
+// are not restored and no target process is launched. The caller must stop every
+// process in the box and ensure RegHive/RegHive.LOG* are unloaded first. If the
+// destination exists, it is atomically moved to a unique sibling .sbxbak-* path
+// before the staged box tree is published. On publish failure a rollback is
+// attempted; if rollback also fails, the old tree remains at the reported backup.
+// Per-file ACLs/metadata are not stored by this archive format; the existing root
+// DACL (Windows) or rwx mode (POSIX) is reused for the staged tree. This primitive is not yet integrated with
+// Sandboxie settings, process control, or SandMan UI.
+// destination_box_directory must already exist as a normal directory; its DACL
+// is used to protect the Windows staging tree and its replacement contents.
+Result<TierARestoreSummary> RestoreTierAFromArchive(
+    const std::string& archive_file,
+    const std::string& destination_box_directory,
+    const TierARestoreOptions& options = {});
 
 const char* ErrorCodeName(ErrorCode code) noexcept;
 

@@ -32,9 +32,13 @@ void PrintUsage() {
         "  SbxState pack <box-dir> <output.sbxstate|output.sbxbase> [--baseline] [--box-name NAME] [--app-name NAME] [--target-json FILE] [--memory-snapshot DIR]\n"
         "  SbxState verify <archive>\n"
         "  SbxState extract <archive> <new-destination-dir>\n"
+        "  SbxState restore-tier-a <archive> <box-dir> --apply --confirm-processes-stopped --confirm-registry-unloaded\n"
         "  SbxState capture-memory <pid> <new-snapshot-dir> --acknowledge-sensitive-data\n\n"
         "Extract refuses to replace an existing destination. It writes to a sibling staging directory,\n"
-        "validates checksums, then atomically renames the complete result into place.\n";
+        "validates checksums, then atomically renames the complete result into place.\n"
+        "Tier A restore is a prototype: only box/ is applied and the old directory is retained as .sbxbak.\n"
+        "The process-stop/hive-unload switches are caller attestations, not Sandboxie checks; use test folders only.\n"
+        "Per-file ACLs, alternate streams, hardlinks, timestamps, and file attributes are not archived.\n";
     std::cout << "Memory capture is experimental, contains sensitive process data, and is not restorable.\n";
 }
 
@@ -129,6 +133,35 @@ int Extract(const std::vector<std::string>& args) {
     if (!result.ok) { PrintError(result.error); return 1; }
     std::cout << "Extracted and verified to: " << args[3] << '\n';
     Log("extract completed destination=" + args[3]);
+    return 0;
+}
+
+// SBXSTATE: Tier A is the only restore path enabled until memory restore passes its safety gates.
+int RestoreTierA(const std::vector<std::string>& args) {
+    if (args.size() != 7 || args[4] != "--apply" ||
+        args[5] != "--confirm-processes-stopped" ||
+        args[6] != "--confirm-registry-unloaded") {
+        PrintUsage();
+        return 2;
+    }
+    Log("tier-a restore started archive=" + args[2] + " destination=" + args[3]);
+    sbxstate::TierARestoreOptions options;
+    options.confirm_all_box_processes_stopped = true;
+    options.confirm_registry_hives_unloaded = true;
+    const auto result = sbxstate::RestoreTierAFromArchive(args[2], args[3], options);
+    if (!result.ok) { PrintError(result.error); return 1; }
+    std::cout << "Tier A prototype applied (box/ only; memory ignored; target process not started).\n"
+              << "Warning: process/hive flags were caller attestations; this CLI did not verify Sandboxie state.\n"
+              << "Per-file ACLs and metadata are not archived; restored entries inherit the destination root policy.\n";
+    if (result.value.previous_box_backed_up) {
+        std::cout << "Previous box preserved at: " << result.value.backup_directory << '\n';
+    } else {
+        std::cout << "No previous box directory existed; no backup was needed.\n";
+    }
+    Log("tier-a restore completed kind=" +
+        std::string(result.value.kind == sbxstate::ArchiveKind::State ? "sbxstate" : "sbxbase") +
+        " box-bytes=" + std::to_string(result.value.box_payload_bytes) +
+        " backup=" + (result.value.previous_box_backed_up ? result.value.backup_directory : "none"));
     return 0;
 }
 
@@ -241,6 +274,7 @@ int Run(const std::vector<std::string>& args) {
     if (command == "pack") return Pack(args);
     if (command == "verify") return Verify(args);
     if (command == "extract") return Extract(args);
+    if (command == "restore-tier-a") return RestoreTierA(args);
     if (command == "capture-memory") return CaptureMemory(args);
     std::cerr << "Unknown command: " << command << '\n';
     PrintUsage();

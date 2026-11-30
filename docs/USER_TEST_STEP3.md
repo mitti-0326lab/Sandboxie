@@ -1,31 +1,53 @@
-# USER TEST — .sbxstate/.sbxbase CLI往復確認
+# USER TEST — .sbxstate/.sbxbase CLI往復とTier A復元
 
-SandMan統合とSandboxieサービス連携は未実装です。このテストはC++アーカイブ層だけを検証します。実際のboxの終了・RegHiveアンロード・置き換えは自動化されていません。
+SandMan統合、Sandboxie設定からのFileRootPath取得、プロセス停止、RegHiveのアンロード確認は未実装です。この手順は使い捨てのテスト用ディレクトリでアーカイブ層とTier A復元プリミティブを検証します。実際のSandboxieボックスには適用しないでください。
 
-## テスト
+## 基本アーカイブ試験
 
 1. `docs/USER_TEST_STEP1.md`の手順でx64版をビルドし、CTestが通ることを確認します。
-2. 使い捨てのディレクトリを用意し、テキストファイル、空ディレクトリ、`target.json`を含めて`.sbxstate`を作ります。
+2. 使い捨ての入力ディレクトリに、テキストファイル、空ディレクトリ、`target.json`を含めて`.sbxstate`を作ります。
 3. `verify`を実行し、エントリ数と未圧縮サイズが表示されることを確認します。
 4. 新規の空いている出力先へ`extract`し、入力コピーと`<destination>\box`以下のファイル内容が一致することを確認します。
-5. 既存ファイルを含む出力先を指定し、拒否されることと既存内容が変わらないことを確認します。
+5. 既存ファイルを含む出力先を`extract`に指定し、拒否されることと既存内容が変わらないことを確認します。
 6. 出力アーカイブのコピーを壊して`verify`し、検証エラーになることを確認します。パストラバーサルはCTestの合成アーカイブで確認します。
 7. `.sbxbase`拡張子と`--baseline`を使って作成し、`verify`の種別表示がbaselineであることを確認します。
 
+## Tier Aの安全な復元試験（テスト用ディレクトリのみ）
+
+`restore-tier-a`はアーカイブ全体のSHA-256等を検証し、`box/`だけを一時領域へ展開して既存のテスト用フォルダと入れ替えます。`memory/`は適用せず、`target.json`に記録されたプロセスも起動しません。既存の復元先は同じ親フォルダに`.sbxbak-*`として残ります。Windowsでは既存ルートのDACLを、POSIXではルートのrwx権限をステージに引き継ぎますが、ファイル単位のACL、POSIX所有者・グループ・ACL、代替データストリーム、ハードリンク、タイムスタンプ、属性はアーカイブに保存されません。
+
+1. 使い捨ての親フォルダ内に`TestBox`を作り、`old-state.txt`へ`before`などの目印を書きます。別の使い捨てディレクトリから`.sbxstate`を作成してください。
+2. 先にプロセス停止・ハイブ解放の確認フラグを省略し、次のコマンドが拒否され、`old-state.txt`が変わらないことを確認します。
+
+   ```text
+   SbxState restore-tier-a <archive.sbxstate> <temp-parent/TestBox>
+   ```
+
+3. 対象が使い捨てテストフォルダであることを再確認してから、明示的な適用フラグ付きで実行します。ここでの確認フラグは呼び出し元の申告であり、プログラムが実プロセス数やRegHive状態を検出した証明ではありません。
+
+   ```text
+   SbxState restore-tier-a <archive.sbxstate> <temp-parent/TestBox> --apply --confirm-processes-stopped --confirm-registry-unloaded
+   ```
+
+4. 成功後、表示されたバックアップ先に旧`old-state.txt`が残ること、新しい`TestBox`内のファイルがアーカイブと一致すること、既存内容をマージせず置き換えることを確認します。置換後のルートで有効なアクセス方針（Windows）またはrwx権限（POSIX）が置換前と同じであることも確認します。
+5. メモリを含む`.sbxstate`から復元した場合は、`TestBox`直下に`memory/`が作られないこと、ターゲットEXEが起動しないことを確認します。
+6. アーカイブ破損版を指定し、復元先と既存バックアップが変更されないことを確認します。復元先の親をシンボリックリンク／ジャンクション経由で指定した場合は拒否されることも確認します。
+7. ログ`%LOCALAPPDATA%\SbxState\logs\sbxstate-cli.log`に開始・完了またはエラーとバックアップ先が記録されることを確認します。
+
 ## 実ボックスへ進める前の停止条件
 
-本実装では、アーカイブを実際の`FileRootPath`へ適用する手順はありません。`RegHive`のアンロード確認、直前状態の`.sbxbak`保存、ファイル／レジストリrootの差し替え、失敗時ロールバックが揃い、Windows実機で検証されるまでは実ボックスへの適用をしないでください。
+この復元APIは、呼び出し元が全プロセス停止とRegHive/RegHive.LOG*アンロードを申告する必要がありますが、現状はその状態を独立に確認しません。Sandboxie設定の`FileRootPath`連携、実際のプロセス終了、ハイブアンロード待ち、失敗時の注入テスト、直前バックアップ世代管理、復元後の通常起動、SandMan統合、Windows実機検証も未完了です。したがって、CLIとAPIは**Tier A復元プロトタイプ**であり、実ボックスに適用しないでください。ファイル単位のACL等は保持されません。
 
 ## 報告テンプレート
 
 ```text
 Windows version/build:
-Sandboxie-Plus version:
+Sandboxie-Plus version (if installed):
 CLI architecture:
 CTest:
 .sbxstate pack/verify/extract:
 .sbxbase pack/verify:
-Corruption/path traversal test:
-Existing-destination protection:
+Tier A test restore and automatic .sbxbak:
+Corrupt archive and reparse-path refusal:
 Log path and errors:
 ```

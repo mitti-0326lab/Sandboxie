@@ -427,6 +427,59 @@ int main() {
         std::cout << "[SKIP] symlink test unavailable on this host\n";
     }
 
+    const fs::path tier_a_parent = root / "tier-a-parent";
+    const fs::path tier_a_box = tier_a_parent / "TestBox";
+    fs::create_directories(tier_a_box, ec);
+    Check(!ec && WriteText(tier_a_box / "old-state.txt", "preserve-before-restore"), "create Tier A pre-restore box");
+#if !defined(_WIN32) && defined(__unix__)
+    const auto tier_a_box_permissions = fs::status(tier_a_box, ec).permissions();
+    Check(!ec, "read existing POSIX box permissions for staged-root test");
+#endif
+    sbxstate::TierARestoreOptions tier_a_options;
+    auto unconfirmed_restore = sbxstate::RestoreTierAFromArchive(archive.u8string(), tier_a_box.u8string(), tier_a_options);
+    Check(!unconfirmed_restore.ok && unconfirmed_restore.error.code == sbxstate::ErrorCode::RestorePreconditionFailed,
+          "Tier A restore requires explicit stopped-process and unloaded-hive confirmations");
+    Check(ReadText(tier_a_box / "old-state.txt") == "preserve-before-restore", "missing confirmation leaves the existing box untouched");
+
+    tier_a_options.confirm_all_box_processes_stopped = true;
+    tier_a_options.confirm_registry_hives_unloaded = true;
+    auto tier_a_restore = sbxstate::RestoreTierAFromArchive(memory_archive.u8string(), tier_a_box.u8string(), tier_a_options);
+    Check(tier_a_restore.ok, tier_a_restore.ok ? "apply Tier A state from a memory-bearing archive" : "apply Tier A state: " + tier_a_restore.error.message);
+    if (tier_a_restore.ok) {
+        Check(tier_a_restore.value.previous_box_backed_up && !tier_a_restore.value.backup_directory.empty(), "Tier A restore reports automatic .sbxbak location");
+        Check(ReadText(fs::u8path(tier_a_restore.value.backup_directory) / "old-state.txt") == "preserve-before-restore", "automatic .sbxbak preserves previous box contents");
+        Check(ReadText(tier_a_box / "drive" / "C" / "Users" / "Test" / "state.txt") == "hello\nworld\n", "Tier A restore publishes verified box files");
+        Check(!fs::exists(tier_a_box / "old-state.txt"), "Tier A restore replaces rather than merges old box contents");
+        Check(!fs::exists(tier_a_box / "memory"), "Tier A restore deliberately does not materialize memory/ entries");
+#if !defined(_WIN32) && defined(__unix__)
+        Check(fs::status(tier_a_box, ec).permissions() == tier_a_box_permissions && !ec,
+              "Tier A staged root retains the existing POSIX box permissions");
+#endif
+    }
+
+    const fs::path tier_a_new_box = tier_a_parent / "NewBox";
+    auto missing_box_restore = sbxstate::RestoreTierAFromArchive(archive.u8string(), tier_a_new_box.u8string(), tier_a_options);
+    Check(!missing_box_restore.ok && missing_box_restore.error.code == sbxstate::ErrorCode::InvalidArgument &&
+          !fs::exists(tier_a_new_box), "Tier A restore refuses a missing FileRootPath without a DACL template");
+
+    const std::string before_corrupt_restore = ReadText(tier_a_box / "drive" / "C" / "Users" / "Test" / "state.txt");
+    auto corrupt_tier_a = sbxstate::RestoreTierAFromArchive(corrupt.u8string(), tier_a_box.u8string(), tier_a_options);
+    Check(!corrupt_tier_a.ok && ReadText(tier_a_box / "drive" / "C" / "Users" / "Test" / "state.txt") == before_corrupt_restore,
+          "corrupt archive is rejected before changing the live box tree");
+
+#if !defined(_WIN32) && defined(__unix__)
+    const fs::path tier_a_link = root / "tier-a-parent-link";
+    std::error_code tier_a_link_ec;
+    fs::create_directory_symlink(tier_a_parent, tier_a_link, tier_a_link_ec);
+    if (!tier_a_link_ec) {
+        auto reparse_restore = sbxstate::RestoreTierAFromArchive(archive.u8string(), (tier_a_link / "EscapedBox").u8string(), tier_a_options);
+        Check(!reparse_restore.ok && reparse_restore.error.code == sbxstate::ErrorCode::UnsafePath,
+              "Tier A restore refuses a symlink/reparse point in the destination path");
+    } else {
+        std::cout << "[SKIP] Tier A symlink-parent test unavailable on this host\n";
+    }
+#endif
+
     fs::remove_all(root, ec);
     if (failures == 0) std::cout << "All sbxstate tests passed.\n";
     return failures == 0 ? 0 : 1;

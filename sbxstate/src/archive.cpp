@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <ostream>
@@ -43,6 +44,7 @@
 #include <openssl/evp.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #ifdef __linux__
@@ -738,6 +740,84 @@ bool CreatePrivateDirectory(const fs::path& path, std::error_code& ec) {
 #endif
 }
 
+bool CreateRestoreStagingDirectory(const fs::path& path, const fs::path& security_template, std::error_code& ec) {
+#ifdef _WIN32
+    // Apply the current box's DACL atomically at creation. This prevents a more
+    // permissive parent ACL from exposing the staging tree or changing access.
+    DWORD descriptor_size = 0;
+    if (!GetFileSecurityW(security_template.c_str(), DACL_SECURITY_INFORMATION, nullptr, 0, &descriptor_size) &&
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+        ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+        return false;
+    }
+    if (descriptor_size == 0) {
+        ec = std::make_error_code(std::errc::permission_denied);
+        return false;
+    }
+    std::vector<std::uint8_t> descriptor(descriptor_size);
+    if (!GetFileSecurityW(security_template.c_str(), DACL_SECURITY_INFORMATION,
+                          reinterpret_cast<PSECURITY_DESCRIPTOR>(descriptor.data()), descriptor_size,
+                          &descriptor_size)) {
+        ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+        return false;
+    }
+    BOOL dacl_present = FALSE;
+    BOOL dacl_defaulted = FALSE;
+    PACL dacl = nullptr;
+    if (!GetSecurityDescriptorDacl(reinterpret_cast<PSECURITY_DESCRIPTOR>(descriptor.data()),
+                                   &dacl_present, &dacl, &dacl_defaulted) || !dacl_present || dacl == nullptr) {
+        ec = std::make_error_code(std::errc::permission_denied);
+        return false;
+    }
+    (void)dacl_defaulted;
+    SECURITY_ATTRIBUTES attributes{};
+    attributes.nLength = sizeof(attributes);
+    attributes.lpSecurityDescriptor = descriptor.data();
+    attributes.bInheritHandle = FALSE;
+    if (CreateDirectoryW(path.c_str(), &attributes) == 0) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) ec = std::make_error_code(std::errc::file_exists);
+        else ec = std::error_code(static_cast<int>(error), std::system_category());
+        return false;
+    }
+    ec.clear();
+    return true;
+#else
+    struct stat template_status{};
+    if (::stat(security_template.c_str(), &template_status) != 0) {
+        ec = std::error_code(errno, std::generic_category());
+        return false;
+    }
+    if (!S_ISDIR(template_status.st_mode)) {
+        ec = std::make_error_code(std::errc::not_a_directory);
+        return false;
+    }
+    const mode_t mode = static_cast<mode_t>(template_status.st_mode & 0777);
+    if (::mkdir(path.c_str(), mode) != 0) {
+        ec = std::error_code(errno, std::generic_category());
+        return false;
+    }
+    if (::chmod(path.c_str(), mode) != 0) {
+        const int error = errno;
+        (void)::rmdir(path.c_str());
+        ec = std::error_code(error, std::generic_category());
+        return false;
+    }
+    ec.clear();
+    return true;
+#endif
+}
+
+bool IsMissingPathError(const std::error_code& ec) {
+    if (ec == std::errc::no_such_file_or_directory) return true;
+#ifdef _WIN32
+    return ec == std::error_code(ERROR_FILE_NOT_FOUND, std::system_category()) ||
+           ec == std::error_code(ERROR_PATH_NOT_FOUND, std::system_category());
+#else
+    return ec == std::errc::no_such_file_or_directory;
+#endif
+}
+
 bool AtomicRenameNoReplace(const fs::path& from, const fs::path& to, std::error_code& ec) {
 #ifdef _WIN32
     if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH) != 0) { ec.clear(); return true; }
@@ -1114,7 +1194,8 @@ bool IsValidTargetJson(const std::string& text) {
 
 Result<ArchiveInfo> ProcessArchive(const fs::path& archive_path,
                                    const VerifyOptions& options,
-                                   const fs::path* staging_directory) {
+                                   const fs::path* staging_directory,
+                                   bool materialize_box_only = false) {
     ZstdReader reader(archive_path);
     if (!reader.Ready()) return Result<ArchiveInfo>::Failure(MakeError(ErrorCode::IoError, reader.Error()));
 
@@ -1222,10 +1303,12 @@ Result<ArchiveInfo> ProcessArchive(const fs::path& archive_path,
             saw_memory_metadata = true;
         }
 
+        const bool materialize_entry = staging_directory != nullptr &&
+            (!materialize_box_only || path == "box" || path.rfind("box/", 0) == 0);
         fs::path output_path;
         ExclusiveOutputFile output;
         bool output_open = false;
-        if (staging_directory != nullptr) {
+        if (materialize_entry) {
             output_path = *staging_directory;
             std::size_t start = 0;
             while (start < path.size()) {
@@ -1685,6 +1768,223 @@ Result<void> ExtractArchive(const std::string& archive_file,
     return Result<void>::Success();
 }
 
+Result<TierARestoreSummary> RestoreTierAFromArchive(
+    const std::string& archive_file,
+    const std::string& destination_box_directory,
+    const TierARestoreOptions& options) {
+    if (archive_file.empty() || destination_box_directory.empty()) {
+        return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::InvalidArgument, "アーカイブとボックスのFileRootPathを指定してください"));
+    }
+    if (!options.confirm_all_box_processes_stopped || !options.confirm_registry_hives_unloaded) {
+        return Result<TierARestoreSummary>::Failure(MakeError(
+            ErrorCode::RestorePreconditionFailed,
+            "適用前にボックス内の全プロセス停止とRegHive/RegHive.LOG*のアンロードを確認してください"));
+    }
+
+    std::error_code ec;
+    fs::path destination = fs::absolute(fs::u8path(destination_box_directory), ec);
+    if (ec) return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::InvalidArgument, "FileRootPathを絶対パスにできません: " + ec.message(), ec.value()));
+    destination = destination.lexically_normal();
+    const fs::path parent = destination.parent_path();
+    if (destination.root_path().empty() || destination.filename().empty() ||
+        parent.empty() || parent == destination.root_path()) {
+        return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::UnsafePath, "ファイルシステム直下またはルート自体は復元先にできません"));
+    }
+
+    const fs::path relative = destination.relative_path();
+    fs::path current = destination.root_path();
+    bool destination_exists = false;
+    for (auto component = relative.begin(); component != relative.end(); ++component) {
+        current /= *component;
+        const bool leaf = std::next(component) == relative.end();
+        std::error_code status_ec;
+        const auto status = fs::symlink_status(current, status_ec);
+        if (status_ec || status.type() == fs::file_type::not_found) {
+            if (leaf && (!status_ec || IsMissingPathError(status_ec))) {
+                return Result<TierARestoreSummary>::Failure(MakeError(
+                    ErrorCode::InvalidArgument, "復元先のFileRootPathが存在しません。既存ボックスを指定してください: " + destination.u8string(), status_ec.value()));
+            }
+            return Result<TierARestoreSummary>::Failure(MakeError(
+                ErrorCode::InvalidArgument, "FileRootPathまたは親ディレクトリを確認できません: " + current.u8string(), status_ec.value()));
+        }
+        if (HasReparsePoint(current)) {
+            return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::UnsafePath, "symlink/reparse pointを通る復元先は拒否しました: " + current.u8string()));
+        }
+        if (!leaf && !fs::is_directory(status)) {
+            return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::InvalidArgument, "FileRootPathの親がディレクトリではありません: " + current.u8string()));
+        }
+        if (leaf) {
+            if (!fs::is_directory(status)) {
+                return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::InvalidArgument, "既存の復元先は通常のディレクトリである必要があります: " + current.u8string()));
+            }
+            destination_exists = true;
+        }
+    }
+
+    auto verified = ProcessArchive(fs::u8path(archive_file), options.verification, nullptr);
+    if (!verified.ok) return Result<TierARestoreSummary>::Failure(verified.error);
+    bool has_box_directory = false;
+    std::uint64_t box_payload_bytes = 0;
+    for (const auto& entry : verified.value.entries) {
+        if (entry.path == "box" && entry.is_directory) has_box_directory = true;
+        if (entry.path == "box" || entry.path.rfind("box/", 0) == 0) {
+            if (entry.size > std::numeric_limits<std::uint64_t>::max() - box_payload_bytes) {
+                return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::LimitExceeded, "box/の展開サイズが上限を超えます"));
+            }
+            box_payload_bytes += entry.size;
+        }
+    }
+    if (!has_box_directory) {
+        return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::InvalidArchive, "アーカイブにbox/ディレクトリがありません"));
+    }
+
+    const auto disk = fs::space(parent, ec);
+    if (ec) return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::IoError, "復元先の空き容量を確認できません: " + ec.message(), ec.value()));
+    std::uint64_t allocation_unit = 0;
+#ifdef _WIN32
+    DWORD sectors_per_cluster = 0;
+    DWORD bytes_per_sector = 0;
+    DWORD free_clusters = 0;
+    DWORD total_clusters = 0;
+    if (!GetDiskFreeSpaceW(parent.root_path().c_str(), &sectors_per_cluster, &bytes_per_sector,
+                           &free_clusters, &total_clusters)) {
+        const DWORD error = GetLastError();
+        return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::IoError, "復元先の割当単位を確認できません", error));
+    }
+    if (sectors_per_cluster == 0 || bytes_per_sector == 0 ||
+        static_cast<std::uint64_t>(sectors_per_cluster) > std::numeric_limits<std::uint64_t>::max() / bytes_per_sector) {
+        return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::IoError, "復元先の割当単位が不正です"));
+    }
+    allocation_unit = static_cast<std::uint64_t>(sectors_per_cluster) * bytes_per_sector;
+#else
+    struct statvfs volume_stats{};
+    if (::statvfs(parent.c_str(), &volume_stats) != 0) {
+        return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::IoError, "復元先の割当単位を確認できません", errno));
+    }
+    allocation_unit = static_cast<std::uint64_t>(volume_stats.f_frsize != 0 ? volume_stats.f_frsize : volume_stats.f_bsize);
+#endif
+    if (allocation_unit == 0) return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::IoError, "復元先の割当単位がゼロです"));
+    constexpr std::uint64_t kRestoreSpaceReserve = 1024 * 1024;
+    std::uint64_t estimated_allocation = kRestoreSpaceReserve;
+    for (const auto& entry : verified.value.entries) {
+        if (entry.path != "box" && entry.path.rfind("box/", 0) != 0) continue;
+        const std::uint64_t data_clusters = entry.is_directory || entry.size == 0
+            ? 0
+            : entry.size / allocation_unit + (entry.size % allocation_unit == 0 ? 0 : 1);
+        // Reserve at least one cluster per entry for data/directory storage and
+        // one more for filesystem metadata, avoiding tiny-file underestimates.
+        const std::uint64_t entry_clusters = std::max<std::uint64_t>(1, data_clusters) + 1;
+        if (entry_clusters > std::numeric_limits<std::uint64_t>::max() / allocation_unit) {
+            return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::LimitExceeded, "box/の割当見積もりが上限を超えます"));
+        }
+        const std::uint64_t entry_allocation = entry_clusters * allocation_unit;
+        if (entry_allocation > std::numeric_limits<std::uint64_t>::max() - estimated_allocation) {
+            return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::LimitExceeded, "box/の割当見積もりが上限を超えます"));
+        }
+        estimated_allocation += entry_allocation;
+    }
+    if (disk.available < estimated_allocation) {
+        return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::InsufficientSpace, "クラスタ丸め・各エントリの管理領域・1 MiBの予備領域を含む復元容量が不足しています"));
+    }
+
+    fs::path staging;
+    bool staging_created = false;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        staging = parent / fs::u8path(destination.filename().u8string() + RandomSuffix());
+        if (CreateRestoreStagingDirectory(staging, destination, ec)) { staging_created = true; break; }
+        if (ec != std::errc::file_exists) {
+            return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::IoError, "復元ステージを作成できません: " + ec.message(), ec.value()));
+        }
+        ec.clear();
+    }
+    if (!staging_created) return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::IoError, "復元ステージ名を確保できません"));
+
+    if (HasReparsePoint(staging) || !fs::is_directory(staging, ec) || ec) {
+        std::error_code cleanup_ec;
+        fs::remove_all(staging, cleanup_ec);
+        return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::UnsafePath, "復元ステージが通常のディレクトリではありません", ec.value()));
+    }
+
+    auto materialized = ProcessArchive(fs::u8path(archive_file), options.verification, &staging, true);
+    if (!materialized.ok) {
+        std::error_code cleanup_ec;
+        fs::remove_all(staging, cleanup_ec);
+        return Result<TierARestoreSummary>::Failure(materialized.error);
+    }
+    bool same_verified_archive = materialized.value.kind == verified.value.kind &&
+        materialized.value.total_uncompressed_bytes == verified.value.total_uncompressed_bytes &&
+        materialized.value.entries.size() == verified.value.entries.size();
+    for (std::size_t i = 0; same_verified_archive && i < verified.value.entries.size(); ++i) {
+        const auto& before = verified.value.entries[i];
+        const auto& after = materialized.value.entries[i];
+        same_verified_archive = before.path == after.path && before.size == after.size &&
+            before.is_directory == after.is_directory && before.sha256 == after.sha256;
+    }
+    if (!same_verified_archive) {
+        std::error_code cleanup_ec;
+        fs::remove_all(staging, cleanup_ec);
+        return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::IntegrityError, "検証後にアーカイブが差し替わったか内容が変化しました。復元を中止しました"));
+    }
+    const fs::path staged_box = staging / "box";
+    if (!fs::is_directory(staged_box, ec) || ec || HasReparsePoint(staged_box)) {
+        std::error_code cleanup_ec;
+        fs::remove_all(staging, cleanup_ec);
+        return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::UnsafePath, "検証済みステージ内のbox/が通常のディレクトリではありません", ec.value()));
+    }
+
+    fs::path backup;
+    bool previous_box_backed_up = false;
+    if (destination_exists) {
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            backup = parent / fs::u8path(destination.filename().u8string() + ".sbxbak" + RandomSuffix());
+            if (AtomicRenameNoReplace(destination, backup, ec)) { previous_box_backed_up = true; break; }
+            std::error_code collision_ec;
+            const auto backup_status = fs::symlink_status(backup, collision_ec);
+            if (!collision_ec && backup_status.type() != fs::file_type::not_found) { ec.clear(); continue; }
+            std::error_code cleanup_ec;
+            fs::remove_all(staging, cleanup_ec);
+            return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::IoError, "既存ボックスを直前バックアップへ移動できません: " + ec.message(), ec.value()));
+        }
+        if (!previous_box_backed_up) {
+            std::error_code cleanup_ec;
+            fs::remove_all(staging, cleanup_ec);
+            return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::IoError, "一意な.sbxbakバックアップ名を確保できません"));
+        }
+    }
+
+    if (!AtomicRenameNoReplace(staged_box, destination, ec)) {
+        const std::error_code publish_ec = ec;
+        if (previous_box_backed_up) {
+            std::error_code rollback_ec;
+            if (!AtomicRenameNoReplace(backup, destination, rollback_ec)) {
+                std::error_code cleanup_ec;
+                fs::remove_all(staging, cleanup_ec);
+                return Result<TierARestoreSummary>::Failure(MakeError(
+                    ErrorCode::IoError,
+                    "新しいbox/の公開とロールバックに失敗しました。旧ボックスはバックアップに保持: " + backup.u8string() +
+                        "; publish=" + publish_ec.message() + "; rollback=" + rollback_ec.message(),
+                    rollback_ec.value()));
+            }
+        }
+        std::error_code cleanup_ec;
+        fs::remove_all(staging, cleanup_ec);
+        return Result<TierARestoreSummary>::Failure(MakeError(
+            ErrorCode::IoError,
+            "新しいbox/を原子的に公開できませんでした。既存状態はロールバック済みです: " + publish_ec.message(),
+            publish_ec.value()));
+    }
+
+    std::error_code cleanup_ec;
+    fs::remove_all(staging, cleanup_ec);
+    TierARestoreSummary summary;
+    summary.kind = verified.value.kind;
+    summary.previous_box_backed_up = previous_box_backed_up;
+    summary.backup_directory = previous_box_backed_up ? backup.u8string() : std::string{};
+    summary.archive_entries = verified.value.entries.size();
+    summary.box_payload_bytes = box_payload_bytes;
+    return Result<TierARestoreSummary>::Success(std::move(summary));
+}
+
 const char* ErrorCodeName(ErrorCode code) noexcept {
     switch (code) {
     case ErrorCode::InvalidArgument: return "InvalidArgument";
@@ -1697,6 +1997,8 @@ const char* ErrorCodeName(ErrorCode code) noexcept {
     case ErrorCode::DestinationExists: return "DestinationExists";
     case ErrorCode::LimitExceeded: return "LimitExceeded";
     case ErrorCode::InvalidArchive: return "InvalidArchive";
+    case ErrorCode::RestorePreconditionFailed: return "RestorePreconditionFailed";
+    case ErrorCode::InsufficientSpace: return "InsufficientSpace";
     }
     return "Unknown";
 }

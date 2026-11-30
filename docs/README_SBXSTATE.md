@@ -4,7 +4,7 @@
 
 `SbxState`は、Sandboxieに依存しないC++17のアーカイブ基盤です。停止済みのテスト用ボックス内容をZstandard圧縮された`.sbxstate`として保存し、SHA-256と形式を検証してから、**新規の空き先**へ展開できます。ベースライン用の`.sbxbase`も同じコンテナで作れます。Windowsには、同一ユーザー・同一セッションの指定プロセスからコミット済み`MEM_PRIVATE`、書き込み可能な`MEM_IMAGE`、コミット済み`MEM_MAPPED`の内容、ネイティブ形式のスレッド`CONTEXT`、ロード済みモジュール一覧を保存する試作を追加しました。完全にゼロのページは対応ファイルシステムでスパース化します。予約`MEM_PRIVATE`と読み取り専用`MEM_IMAGE`は分類・配置情報のみです。`MEM_MAPPED`はバイト列を取得しますが共有関係を維持せず、保存データは復元できません。
 
-現在の実装はCLIのみです。Sandboxieのプロセスを終了したり、`RegHive`のアンロードを待ったり、実際のボックスへファイルを戻したりはしません。既存のボックスを置き換える機能ではありません。メモリ取得はプロセスを一時停止してページを読み取るため、機密情報を含む可能性があり、取得後の復元もできません。使用する場合は、まず合成データだけを使うテスト対象を利用してください。動作確認には、必ずコピーしたテスト用フォルダーを使ってください。
+現在の実装はCLIのみです。Tier Aのディレクトリ差し替えはプロトタイプとして存在しますが、Sandboxieのプロセス停止・`RegHive`アンロード確認、設定からの`FileRootPath`取得、SandMan連携はありません。停止・アンロードの確認フラグは呼び出し側の申告にすぎないため、復元CLIは使い捨てテストフォルダーだけに使用してください。メモリ取得はプロセスを一時停止してページを読み取るため、機密情報を含む可能性があり、取得後の復元もできません。
 
 ## ビルド
 
@@ -32,6 +32,7 @@ Linux ReleaseビルドとCTest（1/1）、合成メモリデータのCLI pack→
 SbxState pack <box-dir> <output.sbxstate|output.sbxbase> [--baseline] [--box-name NAME] [--app-name NAME] [--target-json FILE] [--memory-snapshot DIR]
 SbxState verify <archive>
 SbxState extract <archive> <new-destination-dir>
+SbxState restore-tier-a <archive> <existing-test-box-dir> --apply --confirm-processes-stopped --confirm-registry-unloaded
 SbxState capture-memory <pid> <new-snapshot-dir> --acknowledge-sensitive-data
 ```
 
@@ -41,16 +42,16 @@ SbxState capture-memory <pid> <new-snapshot-dir> --acknowledge-sensitive-data
 
 Windowsの`capture-memory`は、指定PIDのプロセスを一時停止し、コミット済み`MEM_PRIVATE`、書き込み可能なコミット済み`MEM_IMAGE`、コミット済み`MEM_MAPPED`（合計既定上限2 GiB、領域メタデータ1万件、100万の走査領域、スレッド・モジュール各4096件）を取得します。予約`MEM_PRIVATE`と読み取り専用`MEM_IMAGE`は分類・属性のみを記録し、各`MEM_IMAGE`にはモジュールパス・PEタイムスタンプ・SizeOfImageを記録します。完全に読み取れたゼロページは`zero_ranges`に記録し、ファイルシステムが対応すれば領域バイナリをスパースファイルとして保存します。停止中の全スレッドについて、Agentと同じビット数のWindows `CONTEXT_ALL`構造体を個別バイナリに保存し、`threads.json`にTEB・スタック範囲・フラグを記録します。ロード済みイメージのベース・名前・パス・タイムスタンプ・SizeOfImageは`modules.json`にも独立して記録します。AVX等の拡張XSTATEとWoW64の64-bit側コンテキストは未取得です。`MEM_MAPPED`は内容を保存しますが、ファイル-backed／名前付きセクションを再オープンせず、共有関係を維持しないバイト列として記録し、その警告をメタデータ・CLI・ログに出します。取得Agentと対象はx86/x64のビット数を揃え、同一ユーザー・同一Windowsセッションである必要があります。取得先には所有者保護ACLを設定し、`regions.json`・スレッド・モジュール・領域ファイルを含むフォルダー全体を原子的に公開します。PEB/TEB/KUSER_SHARED_DATAのページは除外し、未読範囲とシステム除外範囲を別々に記録します。64-bit Windows上で32-bit AgentからWoW64対象を取ると64-bit側PEB/TEBを安全に除外できないため、その組み合わせは取得前に拒否します。`--acknowledge-sensitive-data`は機密メモリを保存することへの明示的な確認です。取得内容は秘密情報・認証情報を含み得ます。アーカイブはZstandard圧縮のみで暗号化しないため、合成データ以外を保存する場合は、保存先と配布先を含めて慎重に管理してください。
 
-取得はプロセス全体の復元可能なスナップショットではありません。読み取り専用`MEM_IMAGE`のバイト内容は取得せず、マップされたファイル／名前付きセクションの再オープン性は調査せず共有性も維持しません。スレッド保存は通常の`CONTEXT_ALL`構造体に限り、AVX等のXSTATEとWoW64のネイティブ側コンテキストは含みません。`handles.json`にはシステム拡張ハンドル表から取得したハンドル値・型・名前・Fileハンドルの位置をベストエフォートで記録しますが、照会失敗やタイムアウトは`metadata_complete:false`等で明示し、記録値を使ったハンドルの再複製・再接続・復元機能はありません。ブートID・環境ブロック・配置照合・復元処理も未実装です。`regions.json`の`restore_ready`は常に`false`です。`--memory-snapshot DIR`は取得済みフォルダーを`.sbxstate`の`memory/`へ格納する経路で、`.sbxbase`にはメモリデータを格納できません。メモリ取得フォルダーには有効な`regions.json`が必須です。メモリの保存・検証・展開は復元可能性を意味せず、実ボックスには適用しないでください。
+取得はプロセス全体の復元可能なスナップショットではありません。読み取り専用`MEM_IMAGE`のバイト内容は取得せず、マップされたファイル／名前付きセクションの再オープン性は調査せず共有性も維持しません。スレッド保存は通常の`CONTEXT_ALL`構造体に限り、AVX等のXSTATEとWoW64のネイティブ側コンテキストは含みません。`handles.json`にはシステム拡張ハンドル表から取得したハンドル値・型・名前・Fileハンドルの位置をベストエフォートで記録しますが、照会失敗やタイムアウトは`metadata_complete:false`等で明示し、記録値を使ったハンドルの再複製・再接続・復元機能はありません。ブートID・環境ブロック・配置照合・メモリ／スレッド／ハンドル復元は未実装です。`regions.json`の`restore_ready`は常に`false`です。`--memory-snapshot DIR`は取得済みフォルダーを`.sbxstate`の`memory/`へ格納する経路で、`.sbxbase`にはメモリデータを格納できません。メモリ取得フォルダーには有効な`regions.json`が必須です。メモリの保存・検証・展開は復元可能性を意味せず、実ボックスには適用しないでください。
 
 ## 安全上の注意
 
 実ボックスから保存する前に、Sandboxieの既存操作でボックス内プロセスを終了し、サービスがレジストリハイブをアンロードしたことを確認してください。このCLIはその状態を確認できません。ライブの`RegHive`や使用中のファイルを直接パックしないでください。packはファイルシステムsnapshotではないため、処理中に他プロセスが入力フォルダーを書き換えない状態にしてください。
 
-展開結果はアーカイブのレイアウト全体（`manifest.json`、`target.json`、`box/`）です。既存の`FileRootPath`へ上書きコピーしないでください。実際の復元は未実装です。CLIはパストラバーサル、Windows禁止名・ASCII/Unicode大小文字衝突、symlink/reparse point、不可能なファイル階層を拒否し、サイズ・件数に上限を設けていますが、アーカイブ対象ファイルのACL・NTFS代替データストリーム・ハードリンク・タイムスタンプは保持しません。
+`extract`はアーカイブ全体（`manifest.json`、`target.json`、`box/`）を新しい場所へ展開します。Tier Aの`restore-tier-a`はアーカイブ全体を検証したうえで`box/`だけを既存のテストフォルダーに差し替え、旧ディレクトリを同じ親の`.sbxbak-*`に保持し、公開失敗時はロールバックを試みます。`memory/`は適用せず、対象プロセスも起動しません。ルートのDACL（Windows）またはPOSIXのrwx権限を引き継ぎますが、ファイル単位のACL、NTFS代替データストリーム、ハードリンク、タイムスタンプ、属性、POSIXの所有者・グループ・ACLは保存しません。これはSandboxie統合前のプロトタイプで、実際の`FileRootPath`へは使わないでください。CLIはパストラバーサル、Windows禁止名・ASCII/Unicode大小文字衝突、symlink/reparse point、不可能なファイル階層を拒否し、サイズ・件数に上限を設けています。
 
 ## 未実装・次のゲート
 
-SandManの右クリックUI、プロセス追跡、box内Agent、実ボックス復元、ベースライン巻き戻し、Registry Only初期化、直前バックアップ、`.sbxbak`世代管理は未実装です。Windows向けASLR計測ツールとT1/T2/T3テスト対象は追加しましたが、x86/x64実機の各20回測定は未実施です。メモリ取得はスパースゼロページ・標準スレッドコンテキスト・全ロード済みモジュール一覧と、型・名前・File位置を含むベストエフォートの`handles.json`までを記録します（既定4096件、システム表256 MiB、1ハンドル1秒・全体30秒の経過時間予算）。同期NTシステム表照会自体は強制中断できず、返ってきた時点で予算超過を検出します。停止しない照会ワーカーが出た場合は、そのプロセス内で以後のハンドル取得を無効にしてワーカーが累積しないようにします。最新のWindows x86/x64 CI [run 46447049512](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46447049512)ではタイムアウト修正後もBuild・CTest・Probe・CLI smoke testが成功し、x64 CTestで既知File名／位置7、アーカイブ往復、件数上限を検証しました。ハンドル復元、XSTATE/WoW64ネイティブ側コンテキスト、配置照合と復元は未実装です。mapped共有性も維持されません。G1〜G4は未検証です。製品レベルの凍結・復元とは扱わないでください。
+SandManの右クリックUI、プロセス追跡、box内Agent、Sandboxie連携した実ボックス復元、ベースライン巻き戻し、Registry Only初期化、直前バックアップの世代管理は未実装です。現在のTier Aは独立CLIの差し替えプロトタイプに限られ、停止・Hiveアンロードの実測、Sandboxie設定の`FileRootPath`連携、失敗注入、復元後の通常起動、Windows実機確認は未完了です。Windows向けASLR計測ツールとT1/T2/T3テスト対象は追加しましたが、x86/x64実機の各20回測定は未実施です。メモリ取得はスパースゼロページ・標準スレッドコンテキスト・全ロード済みモジュール一覧と、型・名前・File位置を含むベストエフォートの`handles.json`までを記録します（既定4096件、システム表256 MiB、1ハンドル1秒・全体30秒の経過時間予算）。同期NTシステム表照会自体は強制中断できず、返ってきた時点で予算超過を検出します。停止しない照会ワーカーが出た場合は、そのプロセス内で以後のハンドル取得を無効にしてワーカーが累積しないようにします。Windows x86/x64 CI [run 46447049512](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46447049512)はこのTier A追加前のBuild・CTest・Probe・CLI smoke test成功記録です。Tier Aを含む最新CIは別途実行待ちです。ハンドル復元、XSTATE/WoW64ネイティブ側コンテキスト、配置照合とメモリ／スレッド復元は未実装です。mapped共有性も維持されません。G1〜G4は未検証で、仕様書の全要素が揃うまでは作業を完了扱いにしません。
 
 作業根拠は[実装調査](ANALYSIS.md)、判断・未検証事項は[DECISIONS.md](DECISIONS.md)、Windowsでの手動手順は[Step 1](USER_TEST_STEP1.md)と[ASLRスパイク](USER_TEST_STEP2_SPIKE.md)を参照してください。上流の公式リリースは[Sandboxie-PlusのGitHub Releases](https://github.com/sandboxie-plus/Sandboxie/releases)で確認できます。

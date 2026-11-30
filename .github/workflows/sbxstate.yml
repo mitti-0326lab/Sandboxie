@@ -82,6 +82,27 @@ jobs:
           $restoredFile = Join-Path (Join-Path $destination "box") "fixture.txt"
           $actual = [System.IO.File]::ReadAllText($restoredFile)
           if ($actual -ne "windows cli smoke test") { throw "SbxState round-trip content mismatch" }
+          # SBXSTATE: Exercise the guarded Tier A transaction only against this disposable test tree.
+          $restoreParent = Join-Path $root "restore-parent"
+          $boxDir = Join-Path $restoreParent "TestBox"
+          New-Item -ItemType Directory -Force $boxDir | Out-Null
+          $aclSections = [System.Security.AccessControl.AccessControlSections]::Access
+          $originalDacl = (Get-Acl -LiteralPath $boxDir).GetSecurityDescriptorSddlForm($aclSections)
+          $oldMarker = Join-Path $boxDir "old-state.txt"
+          [System.IO.File]::WriteAllText($oldMarker, "preserve this old state", [System.Text.UTF8Encoding]::new($false))
+          & $exe restore-tier-a $archive $boxDir
+          if ($LASTEXITCODE -eq 0) { throw "Tier A restore unexpectedly accepted missing safety flags" }
+          if ([System.IO.File]::ReadAllText($oldMarker) -ne "preserve this old state") { throw "Missing safety flags changed the old box" }
+          & $exe restore-tier-a $archive $boxDir --apply --confirm-processes-stopped --confirm-registry-unloaded
+          if ($LASTEXITCODE -ne 0) { throw "Tier A restore failed with exit code $LASTEXITCODE" }
+          $tierARestored = [System.IO.File]::ReadAllText((Join-Path $boxDir "fixture.txt"))
+          if ($tierARestored -ne "windows cli smoke test") { throw "Tier A restore content mismatch" }
+          $restoredDacl = (Get-Acl -LiteralPath $boxDir).GetSecurityDescriptorSddlForm($aclSections)
+          if ($restoredDacl -ne $originalDacl) { throw "Tier A restore changed the existing box root DACL" }
+          if (Test-Path -LiteralPath $oldMarker) { throw "Tier A restore merged instead of replacing old box contents" }
+          $backup = Get-ChildItem -LiteralPath $restoreParent -Directory -Filter "TestBox.sbxbak*" | Select-Object -First 1
+          if ($null -eq $backup) { throw "Tier A restore did not create its automatic .sbxbak" }
+          if ([System.IO.File]::ReadAllText((Join-Path $backup.FullName "old-state.txt")) -ne "preserve this old state") { throw "Automatic .sbxbak did not preserve the previous box" }
       - name: Collect CLI
         shell: pwsh
         run: |
