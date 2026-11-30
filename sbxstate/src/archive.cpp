@@ -833,9 +833,7 @@ bool ApplyRestoreRootSecurity(const fs::path& path, const fs::path& security_tem
         ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
         return false;
     }
-    constexpr SECURITY_DESCRIPTOR_CONTROL kDaclInheritanceControl =
-        SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED;
-    if ((applied_control & kDaclInheritanceControl) != (control & kDaclInheritanceControl)) {
+    if ((applied_control & SE_DACL_PROTECTED) != (control & SE_DACL_PROTECTED)) {
         ec = std::error_code(static_cast<int>(ERROR_INVALID_DATA), std::system_category());
         return false;
     }
