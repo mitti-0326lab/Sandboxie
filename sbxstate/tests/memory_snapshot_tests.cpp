@@ -129,9 +129,20 @@ int wmain(int argc, wchar_t** argv) {
                 Check(capture.value.mapped_regions > 0 && capture.value.mapped_bytes > 0,
                       "capture reports mapped-memory payload regions");
                 Check(capture.value.bytes_saved > 0, "capture writes readable memory bytes");
+                Check(capture.value.thread_contexts_saved && capture.value.thread_count > 0,
+                      "capture reports saved suspended-thread contexts");
+                Check(capture.value.modules_saved && capture.value.module_count > 0,
+                      "capture reports a saved loaded-module inventory");
                 Check(!capture.value.restore_ready, "capture is explicitly not restore-ready");
                 Check(fs::exists(snapshot_path / L"regions.json"), "capture publishes regions.json");
                 Check(fs::exists(snapshot_path / L"regions" / L"region-000000.bin"), "capture publishes region data");
+                const fs::path context_blob = snapshot_path / L"threads" /
+                    (L"thread-" + std::to_wstring(child.dwThreadId) + L".bin");
+                Check(fs::exists(snapshot_path / L"threads.json") && fs::exists(context_blob) &&
+                          fs::file_size(context_blob, ec) > 0,
+                      "capture publishes the target thread's binary CONTEXT record");
+                Check(fs::exists(snapshot_path / L"modules.json"),
+                      "capture publishes a separate loaded-module inventory");
                 bool marker_found = false;
                 bool image_marker_found = false;
                 bool mapped_marker_found = false;
@@ -153,12 +164,13 @@ int wmain(int argc, wchar_t** argv) {
                 const std::string metadata = ReadText(snapshot_path / L"regions.json");
                 Check(metadata.find("\"format\":\"sbxstate-memory-capture\"") != std::string::npos,
                       "metadata identifies memory capture format");
-                Check(metadata.find("\"format_version\":4") != std::string::npos,
-                      "metadata uses the mapped-memory capture schema version");
+                Check(metadata.find("\"format_version\":5") != std::string::npos,
+                      "metadata uses the sparse/thread/module capture schema version");
                 Check(metadata.find("\"restore_ready\":false") != std::string::npos,
                       "metadata forbids restore use");
-                Check(metadata.find("\"thread_contexts_saved\":false") != std::string::npos,
-                      "metadata records missing thread contexts");
+                Check(metadata.find("\"thread_contexts_saved\":true") != std::string::npos &&
+                          metadata.find("\"modules_saved\":true") != std::string::npos,
+                      "metadata records saved thread contexts and module inventory");
                 Check(metadata.find("\"capture_policy\":\"capture_committed_private_bytes\"") != std::string::npos,
                       "metadata marks committed private regions for byte capture");
                 Check(metadata.find("\"type\":\"MEM_IMAGE\"") != std::string::npos &&
@@ -174,6 +186,16 @@ int wmain(int argc, wchar_t** argv) {
                           HasJsonNumberAfter(metadata, "\"image_timestamp\":", image_path) &&
                           HasJsonNumberAfter(metadata, "\"size_of_image\":", image_path),
                       "image metadata includes a numeric PE timestamp and SizeOfImage");
+                const std::string thread_metadata = ReadText(snapshot_path / L"threads.json");
+                Check(thread_metadata.find("\"format\":\"sbxstate-thread-contexts\"") != std::string::npos &&
+                          thread_metadata.find("\"xstate_saved\":false") != std::string::npos &&
+                          thread_metadata.find("thread-" + std::to_string(child.dwThreadId) + ".bin") != std::string::npos,
+                      "threads.json identifies native CONTEXT blobs and omitted XSTATE");
+                const std::string module_metadata = ReadText(snapshot_path / L"modules.json");
+                Check(module_metadata.find("\"format\":\"sbxstate-loaded-modules\"") != std::string::npos &&
+                          module_metadata.find("SbxStateTestT1.exe") != std::string::npos &&
+                          module_metadata.find("\"size_of_image\":") != std::string::npos,
+                      "modules.json records the complete loaded-image inventory");
                 Check(metadata.find("\"state\":\"MEM_RESERVE\"") != std::string::npos &&
                           metadata.find("\"capture_policy\":\"record_private_reservation_only\"") != std::string::npos,
                       "metadata records the reserved private test region without bytes");
@@ -221,14 +243,21 @@ int wmain(int argc, wchar_t** argv) {
                     Check(verified.ok, verified.ok ? "verify captured memory archive" : verified.error.message.c_str());
                     bool has_memory_metadata = false;
                     bool has_memory_regions = false;
+                    bool has_thread_metadata = false;
+                    bool has_thread_context = false;
+                    bool has_module_metadata = false;
                     if (verified.ok) {
                         for (const auto& entry : verified.value.entries) {
                             if (entry.path == "memory/regions.json") has_memory_metadata = true;
                             if (entry.path.rfind("memory/regions/region-", 0) == 0) has_memory_regions = true;
+                            if (entry.path == "memory/threads.json") has_thread_metadata = true;
+                            if (entry.path == "memory/threads/thread-" + std::to_string(child.dwThreadId) + ".bin") has_thread_context = true;
+                            if (entry.path == "memory/modules.json") has_module_metadata = true;
                         }
                     }
-                    Check(has_memory_metadata && has_memory_regions,
-                          ".sbxstate manifest includes captured memory metadata and regions");
+                    Check(has_memory_metadata && has_memory_regions && has_thread_metadata &&
+                              has_thread_context && has_module_metadata,
+                          ".sbxstate manifest includes memory, thread contexts, and module inventory");
 
                     const fs::path restored_archive = root / L"memory-archive-restored";
                     const auto extracted = sbxstate::ExtractArchive(memory_archive.u8string(), restored_archive.u8string());
@@ -238,6 +267,12 @@ int wmain(int argc, wchar_t** argv) {
                         const std::string extracted_metadata = ReadText(extracted_memory / L"regions.json");
                         Check(extracted_metadata.find("\"restore_ready\":false") != std::string::npos,
                               "archived memory metadata remains explicitly non-restorable");
+                        const std::string archived_context = ReadText(extracted_memory / L"threads" /
+                            (L"thread-" + std::to_wstring(child.dwThreadId) + L".bin"));
+                        Check(archived_context == ReadText(context_blob),
+                              ".sbxstate preserves the thread CONTEXT blob through extract");
+                        Check(ReadText(extracted_memory / L"modules.json") == module_metadata,
+                              ".sbxstate preserves modules.json through extract");
                         bool archived_marker_found = false;
                         bool archived_image_marker_found = false;
                         bool archived_mapped_marker_found = false;

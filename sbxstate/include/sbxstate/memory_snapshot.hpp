@@ -20,6 +20,10 @@ struct MemorySnapshotOptions {
     std::uint32_t max_regions{10000};
     // Bound VirtualQueryEx work even when most address-space regions are not saved.
     std::uint64_t max_regions_scanned{1000000};
+    // Bound serialized thread contexts independently of virtual-memory region counts.
+    std::uint32_t max_threads{4096};
+    // Bound the loaded-image metadata inventory.
+    std::uint32_t max_modules{4096};
 };
 
 struct MemorySnapshotSummary {
@@ -38,9 +42,13 @@ struct MemorySnapshotSummary {
     std::uint64_t zero_bytes_omitted{0};
     std::uint64_t bytes_skipped{0};
     std::uint64_t system_bytes_excluded{0};
+    std::uint64_t thread_count{0};
+    std::uint64_t module_count{0};
     bool capture_complete{false};
-    // This first capture slice intentionally cannot be restored: threads, handles,
-    // modules, boot identity, and address-layout validation are not captured yet.
+    bool thread_contexts_saved{false};
+    bool modules_saved{false};
+    // The capture still cannot be restored: handles, boot identity, and complete
+    // address-layout validation for a fresh process are not implemented.
     bool restore_ready{false};
 };
 

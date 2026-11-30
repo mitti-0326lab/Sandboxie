@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -63,10 +64,14 @@ struct ThreadLayout {
     ULONG_PTR teb{0};
     ULONG_PTR stack_base{0};
     ULONG_PTR stack_limit{0};
+    DWORD context_flags{0};
+    std::string context_file;
+    std::vector<std::uint8_t> context;
 };
 
 struct ImageLayout {
     ULONG_PTR base{0};
+    std::string name;
     std::string path;
     std::uint32_t timestamp{0};
     std::uint32_t size_of_image{0};
@@ -422,7 +427,8 @@ bool IsExcludedPage(ULONG_PTR address, const std::vector<ExcludedRange>& ranges)
 
 bool QueryTargetLayouts(HANDLE process, DWORD process_id, DWORD page_size,
                         std::vector<ExcludedRange>& excluded,
-                        std::vector<ThreadLayout>& threads, ErrorInfo& error) {
+                        std::vector<ThreadLayout>& threads, std::uint32_t max_threads,
+                        ErrorInfo& error) {
     const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     const auto query_process = reinterpret_cast<NtQueryInformationProcessFn>(
         ntdll == nullptr ? nullptr : GetProcAddress(ntdll, "NtQueryInformationProcess"));
@@ -462,7 +468,13 @@ bool QueryTargetLayouts(HANDLE process, DWORD process_id, DWORD page_size,
     }
     while (has_entry) {
         if (entry.th32OwnerProcessID == process_id) {
-            HANDLE thread = OpenThread(THREAD_QUERY_INFORMATION, FALSE, entry.th32ThreadID);
+            if (threads.size() >= max_threads) {
+                CloseHandle(snapshot);
+                error = MakeError(ErrorCode::LimitExceeded, "対象スレッド数が設定上限を超えました");
+                return false;
+            }
+            HANDLE thread = OpenThread(THREAD_QUERY_INFORMATION | THREAD_GET_CONTEXT, FALSE,
+                                       entry.th32ThreadID);
             if (thread == nullptr) {
                 const DWORD code = GetLastError();
                 CloseHandle(snapshot);
@@ -472,15 +484,29 @@ bool QueryTargetLayouts(HANDLE process, DWORD process_id, DWORD page_size,
             ThreadBasicInformationCompat thread_info{};
             const LONG status = query_thread(thread, 0, &thread_info,
                 static_cast<ULONG>(sizeof(thread_info)), nullptr);
-            CloseHandle(thread);
             if (status < 0 || thread_info.teb_base_address == nullptr) {
+                CloseHandle(thread);
                 CloseHandle(snapshot);
                 error = MakeError(ErrorCode::IoError, "対象スレッドのTEBを取得できません", status);
                 return false;
             }
+            CONTEXT context{};
+            context.ContextFlags = CONTEXT_ALL;
+            if (!GetThreadContext(thread, &context)) {
+                const DWORD code = GetLastError();
+                CloseHandle(thread);
+                CloseHandle(snapshot);
+                error = MakeError(ErrorCode::IoError, "停止中スレッドのCPUコンテキストを取得できません", code);
+                return false;
+            }
+            CloseHandle(thread);
             ThreadLayout layout{};
             layout.id = entry.th32ThreadID;
             layout.teb = reinterpret_cast<ULONG_PTR>(thread_info.teb_base_address);
+            layout.context_flags = context.ContextFlags;
+            layout.context_file = "threads/thread-" + std::to_string(layout.id) + ".bin";
+            layout.context.resize(sizeof(context));
+            std::memcpy(layout.context.data(), &context, sizeof(context));
             if (!AddExcludedRange(excluded, layout.teb, page_size, "TEB")) {
                 CloseHandle(snapshot);
                 error = MakeError(ErrorCode::InvalidArgument, "TEBの除外範囲を計算できません");
@@ -528,6 +554,14 @@ bool ReadImageLayout(HANDLE process, const MODULEENTRY32W& module,
     }
     std::string utf8_path;
     if (!Utf8FromWide(std::wstring(module.szExePath, path_end), utf8_path, error)) return false;
+    const wchar_t* name_limit = module.szModule + sizeof(module.szModule) / sizeof(module.szModule[0]);
+    const wchar_t* name_end = std::find(module.szModule, name_limit, L'\0');
+    if (name_end == name_limit) {
+        error = MakeError(ErrorCode::InvalidArchive, "モジュール名がバッファー内で終端されていません");
+        return false;
+    }
+    std::string utf8_name;
+    if (!Utf8FromWide(std::wstring(module.szModule, name_end), utf8_name, error)) return false;
 
     IMAGE_DOS_HEADER dos{};
     SIZE_T bytes_read = 0;
@@ -578,6 +612,7 @@ bool ReadImageLayout(HANDLE process, const MODULEENTRY32W& module,
     }
 
     layout.base = reinterpret_cast<ULONG_PTR>(module.modBaseAddr);
+    layout.name = std::move(utf8_name);
     layout.path = std::move(utf8_path);
     layout.timestamp = headers.FileHeader.TimeDateStamp;
     layout.size_of_image = headers.OptionalHeader.SizeOfImage;
@@ -585,7 +620,8 @@ bool ReadImageLayout(HANDLE process, const MODULEENTRY32W& module,
 }
 
 bool QueryImageLayouts(HANDLE process, DWORD process_id,
-                       std::vector<ImageLayout>& images, ErrorInfo& error) {
+                       std::vector<ImageLayout>& images, std::uint32_t max_modules,
+                       ErrorInfo& error) {
     HANDLE snapshot = INVALID_HANDLE_VALUE;
     for (unsigned attempt = 0; attempt < 8; ++attempt) {
         snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, process_id);
@@ -611,6 +647,11 @@ bool QueryImageLayouts(HANDLE process, DWORD process_id,
         return false;
     }
     while (has_entry) {
+        if (images.size() >= max_modules) {
+            CloseHandle(snapshot);
+            error = MakeError(ErrorCode::LimitExceeded, "ロード済みモジュール数が設定上限を超えました");
+            return false;
+        }
         ImageLayout image{};
         if (!ReadImageLayout(process, entry, image, error)) {
             CloseHandle(snapshot);
@@ -639,17 +680,19 @@ std::string BuildMetadata(const MemorySnapshotSummary& summary,
     std::ostringstream out;
     out << "{\n"
         << "  \"format\":\"sbxstate-memory-capture\",\n"
-        << "  \"format_version\":4,\n"
+        << "  \"format_version\":5,\n"
         << "  \"captured_utc\":\"" << UtcNow() << "\",\n"
         << "  \"process_id\":" << summary.process_id << ",\n"
         << "  \"architecture\":\"" << summary.architecture << "\",\n"
-        << "  \"capture_scope\":\"committed MEM_PRIVATE bytes, writable committed MEM_IMAGE bytes, and committed MEM_MAPPED bytes; mapped-section sharing is not preserved; MEM_IMAGE records include module path and PE layout metadata\",\n"
+        << "  \"capture_scope\":\"committed MEM_PRIVATE bytes, writable committed MEM_IMAGE bytes, committed MEM_MAPPED bytes, native thread CONTEXT records, and loaded-module inventory; mapped-section sharing is not preserved\",\n"
         << "  \"capture_complete\":" << (summary.capture_complete ? "true" : "false") << ",\n"
         << "  \"restore_ready\":false,\n"
-        << "  \"thread_contexts_saved\":false,\n"
+        << "  \"thread_contexts_saved\":" << (summary.thread_contexts_saved ? "true" : "false") << ",\n"
         << "  \"handles_saved\":false,\n"
-        << "  \"modules_saved\":false,\n"
+        << "  \"modules_saved\":" << (summary.modules_saved ? "true" : "false") << ",\n"
         << "  \"summary\":{\"regions_scanned\":" << summary.regions_scanned
+        << ",\"thread_count\":" << summary.thread_count
+        << ",\"module_count\":" << summary.module_count
         << ",\"regions_recorded\":" << regions.size()
         << ",\"payload_regions\":" << summary.payload_regions
         << ",\"private_regions\":" << summary.private_regions
@@ -675,7 +718,10 @@ std::string BuildMetadata(const MemorySnapshotSummary& summary,
         out << "{\"thread_id\":" << threads[i].id << ",\"teb\":\""
             << HexAddress(threads[i].teb) << "\",\"stack_base\":\""
             << HexAddress(threads[i].stack_base) << "\",\"stack_limit\":\""
-            << HexAddress(threads[i].stack_limit) << "\"}";
+            << HexAddress(threads[i].stack_limit) << "\",\"context_file\":\""
+            << JsonEscape(threads[i].context_file) << "\",\"context_flags\":"
+            << threads[i].context_flags << ",\"context_size\":" << threads[i].context.size()
+            << ",\"xstate_saved\":false,\"native_wow64_context_saved\":false}";
     }
     out << "],\n  \"regions\":[";
     for (std::size_t i = 0; i < regions.size(); ++i) {
@@ -728,6 +774,78 @@ std::string BuildMetadata(const MemorySnapshotSummary& summary,
     return out.str();
 }
 
+std::string BuildThreadsJson(const std::string& architecture,
+                             const std::vector<ThreadLayout>& threads) {
+    std::ostringstream out;
+    out << "{\"format\":\"sbxstate-thread-contexts\",\"format_version\":1"
+        << ",\"architecture\":\"" << architecture
+        << "\",\"context_kind\":\"native-architecture-CONTEXT\",\"xstate_saved\":false"
+        << ",\"native_wow64_context_saved\":false,\"threads\":[";
+    for (std::size_t i = 0; i < threads.size(); ++i) {
+        if (i != 0) out << ',';
+        const ThreadLayout& thread = threads[i];
+        out << "{\"thread_id\":" << thread.id << ",\"teb\":\"" << HexAddress(thread.teb)
+            << "\",\"stack_base\":\"" << HexAddress(thread.stack_base)
+            << "\",\"stack_limit\":\"" << HexAddress(thread.stack_limit)
+            << "\",\"context_file\":\"" << JsonEscape(thread.context_file)
+            << "\",\"context_flags\":" << thread.context_flags
+            << ",\"context_size\":" << thread.context.size()
+            << ",\"xstate_saved\":false,\"native_wow64_context_saved\":false}";
+    }
+    out << "]}\n";
+    return out.str();
+}
+
+std::string BuildModulesJson(const std::string& architecture,
+                             const std::vector<ImageLayout>& images) {
+    std::ostringstream out;
+    out << "{\"format\":\"sbxstate-loaded-modules\",\"format_version\":1"
+        << ",\"architecture\":\"" << architecture << "\",\"modules\":[";
+    for (std::size_t i = 0; i < images.size(); ++i) {
+        if (i != 0) out << ',';
+        const ImageLayout& image = images[i];
+        out << "{\"base\":\"" << HexAddress(image.base)
+            << "\",\"name\":\"" << JsonEscape(image.name)
+            << "\",\"path\":\"" << JsonEscape(image.path)
+            << "\",\"timestamp\":" << image.timestamp
+            << ",\"size_of_image\":" << image.size_of_image << "}";
+    }
+    out << "]}\n";
+    return out.str();
+}
+
+bool WriteStagedFile(const fs::path& path, const void* bytes, std::size_t size, DWORD& error) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+        return false;
+    }
+    std::size_t offset = 0;
+    while (offset < size) {
+        const DWORD request = static_cast<DWORD>(std::min<std::size_t>(size - offset, MAXDWORD));
+        DWORD written = 0;
+        if (!WriteFile(file, static_cast<const char*>(bytes) + offset, request, &written, nullptr) || written == 0) {
+            error = GetLastError();
+            if (error == ERROR_SUCCESS) error = ERROR_WRITE_FAULT;
+            CloseHandle(file);
+            return false;
+        }
+        offset += written;
+    }
+    if (!FlushFileBuffers(file)) {
+        error = GetLastError();
+        CloseHandle(file);
+        return false;
+    }
+    if (!CloseHandle(file)) {
+        error = GetLastError();
+        return false;
+    }
+    error = ERROR_SUCCESS;
+    return true;
+}
+
 } // namespace
 
 Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
@@ -737,7 +855,7 @@ Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
         return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::InvalidArgument, "processと新規保存先を指定してください"));
     }
     if (options.max_captured_bytes == 0 || options.max_regions == 0 ||
-        options.max_regions_scanned == 0) {
+        options.max_regions_scanned == 0 || options.max_threads == 0 || options.max_modules == 0) {
         return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::InvalidArgument, "メモリ取得上限が不正です"));
     }
     const DWORD process_id = GetProcessId(process);
@@ -782,16 +900,19 @@ Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
     std::vector<ExcludedRange> excluded;
     std::vector<ThreadLayout> threads;
     ErrorInfo query_error{};
-    if (!QueryTargetLayouts(process, process_id, system.dwPageSize, excluded, threads, query_error)) {
+    if (!QueryTargetLayouts(process, process_id, system.dwPageSize, excluded, threads,
+                            options.max_threads, query_error)) {
         query_error.message += resume_with_error();
         return Result<MemorySnapshotSummary>::Failure(std::move(query_error));
     }
     std::vector<ImageLayout> image_layouts;
     ErrorInfo image_error{};
-    if (!QueryImageLayouts(process, process_id, image_layouts, image_error)) {
+    if (!QueryImageLayouts(process, process_id, image_layouts, options.max_modules, image_error)) {
         image_error.message += resume_with_error();
         return Result<MemorySnapshotSummary>::Failure(std::move(image_error));
     }
+    summary.thread_count = threads.size();
+    summary.module_count = image_layouts.size();
 
     const fs::path destination = fs::u8path(destination_directory);
     std::error_code ec;
@@ -1007,6 +1128,42 @@ Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
         return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError,
             "メモリ取得後に対象プロセスを再開できませんでした。停止状態が残っている可能性があります", resume_status));
     }
+
+    const fs::path thread_directory = staging / L"threads";
+    if (!fs::create_directory(thread_directory, ec) || ec) {
+        const int code = ec.value();
+        fs::remove_all(staging, ec);
+        return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError,
+            "スレッドコンテキスト保存用ディレクトリを作成できません", code));
+    }
+    for (const ThreadLayout& thread : threads) {
+        DWORD code = ERROR_SUCCESS;
+        const fs::path context_path = staging / fs::u8path(thread.context_file);
+        if (!WriteStagedFile(context_path, thread.context.data(), thread.context.size(), code)) {
+            fs::remove_all(staging, ec);
+            return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError,
+                "スレッドコンテキストを書き込めません: " + thread.context_file, code));
+        }
+    }
+    const std::string thread_metadata = BuildThreadsJson(summary.architecture, threads);
+    DWORD output_error = ERROR_SUCCESS;
+    if (!WriteStagedFile(staging / L"threads.json", thread_metadata.data(),
+                         thread_metadata.size(), output_error)) {
+        fs::remove_all(staging, ec);
+        return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError,
+            "threads.jsonを書き込めません", output_error));
+    }
+    summary.thread_contexts_saved = true;
+
+    const std::string module_metadata = BuildModulesJson(summary.architecture, image_layouts);
+    output_error = ERROR_SUCCESS;
+    if (!WriteStagedFile(staging / L"modules.json", module_metadata.data(),
+                         module_metadata.size(), output_error)) {
+        fs::remove_all(staging, ec);
+        return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError,
+            "modules.jsonを書き込めません", output_error));
+    }
+    summary.modules_saved = true;
 
     const std::string metadata = BuildMetadata(summary, excluded, threads, regions);
     std::ofstream metadata_file(staging / L"regions.json", std::ios::binary | std::ios::trunc);
