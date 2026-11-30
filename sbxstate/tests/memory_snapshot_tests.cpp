@@ -31,6 +31,22 @@ std::string ReadText(const fs::path& path) {
     return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
 }
 
+bool WriteText(const fs::path& path, const std::string& value) {
+    std::ofstream output(path, std::ios::binary);
+    output.write(value.data(), static_cast<std::streamsize>(value.size()));
+    return static_cast<bool>(output);
+}
+
+bool IsUnsupportedWow64Capture() {
+    SYSTEM_INFO native_system{};
+    GetNativeSystemInfo(&native_system);
+    BOOL current_process_wow64 = FALSE;
+    return sizeof(void*) == 4 &&
+        native_system.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64 &&
+        IsWow64Process(GetCurrentProcess(), &current_process_wow64) != FALSE &&
+        current_process_wow64 != FALSE;
+}
+
 bool HasPrefixEntry(const fs::path& parent, const std::wstring& prefix) {
     std::error_code ec;
     for (fs::directory_iterator it(parent, ec), end; !ec && it != end; it.increment(ec)) {
@@ -76,104 +92,127 @@ int wmain(int argc, wchar_t** argv) {
     Check(process != nullptr, "open child with query/read/suspend rights");
     if (process != nullptr) {
         const fs::path snapshot_path = root / L"capture";
-        const auto capture = sbxstate::CaptureProcessMemorySnapshot(process, snapshot_path.u8string());
-        Check(capture.ok, capture.ok ? "capture private committed memory" : capture.error.message.c_str());
-        if (capture.ok) {
-            Check(capture.value.private_regions > 0, "capture reports private committed regions");
-            Check(capture.value.bytes_saved > 0, "capture writes readable memory bytes");
-            Check(!capture.value.restore_ready, "capture is explicitly not restore-ready");
-            Check(fs::exists(snapshot_path / L"regions.json"), "capture publishes regions.json");
-            Check(fs::exists(snapshot_path / L"regions" / L"region-000000.bin"), "capture publishes region data");
-            bool marker_found = false;
-            const std::string marker = "SBXSTATE_MEMORY_CAPTURE_TEST_MARKER_7F3A92C1";
-            std::error_code scan_error;
-            for (fs::recursive_directory_iterator it(snapshot_path / L"regions", scan_error), end;
-                 !scan_error && it != end; it.increment(scan_error)) {
-                if (!it->is_regular_file(scan_error) || scan_error) continue;
-                const std::string bytes = ReadText(it->path());
-                if (bytes.find(marker) != std::string::npos) { marker_found = true; break; }
-            }
-            Check(marker_found, "snapshot contains the T1 private-memory marker bytes");
-            const std::string metadata = ReadText(snapshot_path / L"regions.json");
-            Check(metadata.find("\"format\":\"sbxstate-memory-capture\"") != std::string::npos,
-                  "metadata identifies memory capture format");
-            Check(metadata.find("\"restore_ready\":false") != std::string::npos,
-                  "metadata forbids restore use");
-            Check(metadata.find("\"thread_contexts_saved\":false") != std::string::npos,
-                  "metadata records missing thread contexts");
-
-            const fs::path box_source = root / L"memory-archive-box";
-            fs::create_directory(box_source, ec);
-            Check(!ec, "create box fixture for memory archive integration");
-            Check(WriteText(box_source / L"fixture.txt", "memory archive integration fixture"),
-                  "write box fixture for memory archive integration");
-            sbxstate::PackOptions pack_options;
-            pack_options.box_name = "MemoryCaptureTest";
-            pack_options.app_name = "SbxStateTestT1";
-            pack_options.target_json = "{\"executable\":\"SbxStateTestT1.exe\",\"arguments\":[],\"working_directory\":\"\",\"environment\":{}}";
-            pack_options.memory_snapshot_directory = snapshot_path.u8string();
-            const fs::path memory_archive = root / L"memory-roundtrip.sbxstate";
-            const auto packed = sbxstate::PackDirectory(box_source.u8string(), memory_archive.u8string(), pack_options);
-            Check(packed.ok, packed.ok ? "pack captured memory into .sbxstate" : packed.error.message.c_str());
-            if (packed.ok) {
-                const auto verified = sbxstate::VerifyArchive(memory_archive.u8string());
-                Check(verified.ok, verified.ok ? "verify captured memory archive" : verified.error.message.c_str());
-                bool has_memory_metadata = false;
-                bool has_memory_regions = false;
-                if (verified.ok) {
-                    for (const auto& entry : verified.value.entries) {
-                        if (entry.path == "memory/regions.json") has_memory_metadata = true;
-                        if (entry.path.rfind("memory/regions/region-", 0) == 0) has_memory_regions = true;
-                    }
+        if (IsUnsupportedWow64Capture()) {
+            const auto capture = sbxstate::CaptureProcessMemorySnapshot(process, snapshot_path.u8string());
+            Check(!capture.ok && capture.error.code == sbxstate::ErrorCode::InvalidArgument,
+                  "refuse WoW64 capture when native PEB/TEB cannot be excluded");
+            Check(!fs::exists(snapshot_path), "WoW64 refusal creates no memory snapshot");
+        } else {
+            const auto capture = sbxstate::CaptureProcessMemorySnapshot(process, snapshot_path.u8string());
+            Check(capture.ok, capture.ok ? "capture private committed memory" : capture.error.message.c_str());
+            if (capture.ok) {
+                Check(capture.value.private_regions > 0, "capture reports private committed regions");
+                Check(capture.value.bytes_saved > 0, "capture writes readable memory bytes");
+                Check(!capture.value.restore_ready, "capture is explicitly not restore-ready");
+                Check(fs::exists(snapshot_path / L"regions.json"), "capture publishes regions.json");
+                Check(fs::exists(snapshot_path / L"regions" / L"region-000000.bin"), "capture publishes region data");
+                bool marker_found = false;
+                const std::string marker = "SBXSTATE_MEMORY_CAPTURE_TEST_MARKER_7F3A92C1";
+                std::error_code scan_error;
+                for (fs::recursive_directory_iterator it(snapshot_path / L"regions", scan_error), end;
+                     !scan_error && it != end; it.increment(scan_error)) {
+                    if (!it->is_regular_file(scan_error) || scan_error) continue;
+                    const std::string bytes = ReadText(it->path());
+                    if (bytes.find(marker) != std::string::npos) { marker_found = true; break; }
                 }
-                Check(has_memory_metadata && has_memory_regions,
-                      ".sbxstate manifest includes captured memory metadata and regions");
+                Check(marker_found, "snapshot contains the T1 private-memory marker bytes");
+                const std::string metadata = ReadText(snapshot_path / L"regions.json");
+                Check(metadata.find("\"format\":\"sbxstate-memory-capture\"") != std::string::npos,
+                      "metadata identifies memory capture format");
+                Check(metadata.find("\"restore_ready\":false") != std::string::npos,
+                      "metadata forbids restore use");
+                Check(metadata.find("\"thread_contexts_saved\":false") != std::string::npos,
+                      "metadata records missing thread contexts");
+                SYSTEM_INFO page_info{};
+                GetSystemInfo(&page_info);
+                const std::string unreadable_page_range =
+                    "\"unreadable_ranges\":[{\"offset\":0,\"size\":" +
+                    std::to_string(page_info.dwPageSize) + "}]";
+                Check(metadata.find(unreadable_page_range) != std::string::npos,
+                      "metadata records exact unreadable page offset and size");
 
-                const fs::path restored_archive = root / L"memory-archive-restored";
-                const auto extracted = sbxstate::ExtractArchive(memory_archive.u8string(), restored_archive.u8string());
-                Check(extracted.ok, extracted.ok ? "extract captured memory archive" : extracted.error.message.c_str());
-                if (extracted.ok) {
-                    const fs::path extracted_memory = restored_archive / L"memory";
-                    const std::string extracted_metadata = ReadText(extracted_memory / L"regions.json");
-                    Check(extracted_metadata.find("\"restore_ready\":false") != std::string::npos,
-                          "archived memory metadata remains explicitly non-restorable");
-                    bool archived_marker_found = false;
-                    std::error_code scan_error;
-                    for (fs::recursive_directory_iterator it(extracted_memory / L"regions", scan_error), end;
-                         !scan_error && it != end; it.increment(scan_error)) {
-                        if (!it->is_regular_file(scan_error) || scan_error) continue;
-                        if (ReadText(it->path()).find(marker) != std::string::npos) {
-                            archived_marker_found = true;
-                            break;
+                const fs::path box_source = root / L"memory-archive-box";
+                fs::create_directory(box_source, ec);
+                Check(!ec, "create box fixture for memory archive integration");
+                Check(WriteText(box_source / L"fixture.txt", "memory archive integration fixture"),
+                      "write box fixture for memory archive integration");
+                sbxstate::PackOptions pack_options;
+                pack_options.box_name = "MemoryCaptureTest";
+                pack_options.app_name = "SbxStateTestT1";
+                pack_options.target_json = "{\"executable\":\"SbxStateTestT1.exe\",\"arguments\":[],\"working_directory\":\"\",\"environment\":{}}";
+                pack_options.memory_snapshot_directory = snapshot_path.u8string();
+                const fs::path memory_archive = root / L"memory-roundtrip.sbxstate";
+                const auto packed = sbxstate::PackDirectory(box_source.u8string(), memory_archive.u8string(), pack_options);
+                Check(packed.ok, packed.ok ? "pack captured memory into .sbxstate" : packed.error.message.c_str());
+                if (packed.ok) {
+                    const auto verified = sbxstate::VerifyArchive(memory_archive.u8string());
+                    Check(verified.ok, verified.ok ? "verify captured memory archive" : verified.error.message.c_str());
+                    bool has_memory_metadata = false;
+                    bool has_memory_regions = false;
+                    if (verified.ok) {
+                        for (const auto& entry : verified.value.entries) {
+                            if (entry.path == "memory/regions.json") has_memory_metadata = true;
+                            if (entry.path.rfind("memory/regions/region-", 0) == 0) has_memory_regions = true;
                         }
                     }
-                    Check(archived_marker_found,
-                          ".sbxstate preserves captured process-memory marker through extract");
+                    Check(has_memory_metadata && has_memory_regions,
+                          ".sbxstate manifest includes captured memory metadata and regions");
+
+                    const fs::path restored_archive = root / L"memory-archive-restored";
+                    const auto extracted = sbxstate::ExtractArchive(memory_archive.u8string(), restored_archive.u8string());
+                    Check(extracted.ok, extracted.ok ? "extract captured memory archive" : extracted.error.message.c_str());
+                    if (extracted.ok) {
+                        const fs::path extracted_memory = restored_archive / L"memory";
+                        const std::string extracted_metadata = ReadText(extracted_memory / L"regions.json");
+                        Check(extracted_metadata.find("\"restore_ready\":false") != std::string::npos,
+                              "archived memory metadata remains explicitly non-restorable");
+                        bool archived_marker_found = false;
+                        std::error_code scan_error;
+                        for (fs::recursive_directory_iterator it(extracted_memory / L"regions", scan_error), end;
+                             !scan_error && it != end; it.increment(scan_error)) {
+                            if (!it->is_regular_file(scan_error) || scan_error) continue;
+                            if (ReadText(it->path()).find(marker) != std::string::npos) {
+                                archived_marker_found = true;
+                                break;
+                            }
+                        }
+                        Check(archived_marker_found,
+                              ".sbxstate preserves captured process-memory marker through extract");
+                    }
                 }
             }
-        }
 
-        sbxstate::MemorySnapshotOptions tiny_limit{};
-        tiny_limit.max_committed_private_bytes = 1;
-        const fs::path limited_path = root / L"limited-capture";
-        const auto limited = sbxstate::CaptureProcessMemorySnapshot(process, limited_path.u8string(), tiny_limit);
-        Check(!limited.ok && limited.error.code == sbxstate::ErrorCode::LimitExceeded,
-              "fail closed when committed-private size exceeds configured limit");
-        Check(!fs::exists(limited_path) && !HasPrefixEntry(root, L"limited-capture.sbxstate-tmp-"),
-              "remove staging output after size-limit failure");
+            sbxstate::MemorySnapshotOptions tiny_limit{};
+            tiny_limit.max_committed_private_bytes = 1;
+            const fs::path limited_path = root / L"limited-capture";
+            const auto limited = sbxstate::CaptureProcessMemorySnapshot(process, limited_path.u8string(), tiny_limit);
+            Check(!limited.ok && limited.error.code == sbxstate::ErrorCode::LimitExceeded,
+                  "fail closed when committed-private size exceeds configured limit");
+            Check(!fs::exists(limited_path) && !HasPrefixEntry(root, L"limited-capture.sbxstate-tmp-"),
+                  "remove staging output after size-limit failure");
 
-        const fs::path existing_path = root / L"existing-capture";
-        fs::create_directory(existing_path, ec);
-        Check(!ec, "create pre-existing destination fixture");
-        {
-            std::ofstream sentinel(existing_path / L"sentinel.txt", std::ios::binary);
-            sentinel << "preserve";
+            sbxstate::MemorySnapshotOptions scan_limit{};
+            scan_limit.max_regions_scanned = 1;
+            const fs::path scan_limited_path = root / L"scan-limited-capture";
+            const auto scan_limited = sbxstate::CaptureProcessMemorySnapshot(process, scan_limited_path.u8string(), scan_limit);
+            Check(!scan_limited.ok && scan_limited.error.code == sbxstate::ErrorCode::LimitExceeded,
+                  "fail closed when total address-space scan limit is exceeded");
+            Check(!fs::exists(scan_limited_path) && !HasPrefixEntry(root, L"scan-limited-capture.sbxstate-tmp-"),
+                  "remove staging output after scan-limit failure");
+
+            const fs::path existing_path = root / L"existing-capture";
+            fs::create_directory(existing_path, ec);
+            Check(!ec, "create pre-existing destination fixture");
+            {
+                std::ofstream sentinel(existing_path / L"sentinel.txt", std::ios::binary);
+                sentinel << "preserve";
+            }
+            const auto refused = sbxstate::CaptureProcessMemorySnapshot(process, existing_path.u8string());
+            Check(!refused.ok && refused.error.code == sbxstate::ErrorCode::DestinationExists,
+                  "refuse a pre-existing memory destination");
+            Check(ReadText(existing_path / L"sentinel.txt") == "preserve",
+                  "preserve existing memory destination contents");
         }
-        const auto refused = sbxstate::CaptureProcessMemorySnapshot(process, existing_path.u8string());
-        Check(!refused.ok && refused.error.code == sbxstate::ErrorCode::DestinationExists,
-              "refuse a pre-existing memory destination");
-        Check(ReadText(existing_path / L"sentinel.txt") == "preserve",
-              "preserve existing memory destination contents");
         CloseHandle(process);
     }
 

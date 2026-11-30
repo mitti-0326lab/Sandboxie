@@ -39,7 +39,7 @@ SbxState capture-memory <pid> <new-snapshot-dir> --acknowledge-sensitive-data
 
 `verify`はZstandardフレーム、コンテナ版数、全エントリのSHA-256、manifest JSON構造、`target.json`のJSON構文、実エントリ一覧を検証します。packとverifyはmanifestとtargetを含めて合計非圧縮サイズを制限します。`extract`は所有者専用の一時ディレクトリ（POSIX 0700／Windows保護ACL）に排他的・no-followで展開し、検証成功後にだけ新規出力先へ原子的に移します。既存の出力先を上書きすることはありません。実行ログはWindowsでは`%LOCALAPPDATA%\SbxState\logs\sbxstate-cli.log`、Linuxでは`~/.local/state/sbxstate/logs/sbxstate-cli.log`に追記します。
 
-Windowsの`capture-memory`は、指定PIDのプロセスを一時停止し、コミット済み`MEM_PRIVATE`ページ（既定上限2 GiB、1万領域）を新しい保存先へ取得します。取得Agentと対象はx86/x64のビット数を揃え、同一ユーザー・同一Windowsセッションである必要があります。取得先には所有者保護ACLを設定し、`regions.json`と領域バイナリを原子的に公開します。PEB/TEB/KUSER_SHARED_DATAのページは除外し、読み取れないページをスキップした場合は不完全として記録します。`--acknowledge-sensitive-data`は機密メモリを保存することへの明示的な確認です。取得内容は秘密情報・認証情報を含み得ます。アーカイブはZstandard圧縮のみで暗号化しないため、合成データ以外を保存する場合は、保存先と配布先を含めて慎重に管理してください。
+Windowsの`capture-memory`は、指定PIDのプロセスを一時停止し、コミット済み`MEM_PRIVATE`ページ（既定上限2 GiB、1万の保存領域、100万の走査領域）を新しい保存先へ取得します。取得Agentと対象はx86/x64のビット数を揃え、同一ユーザー・同一Windowsセッションである必要があります。取得先には所有者保護ACLを設定し、`regions.json`と領域バイナリを原子的に公開します。PEB/TEB/KUSER_SHARED_DATAのページは除外し、読み取れないバイト範囲はオフセット付きで記録します。64-bit Windows上で32-bit AgentからWoW64対象を取ると64-bit側PEB/TEBを安全に除外できないため、その組み合わせは取得前に拒否します。`--acknowledge-sensitive-data`は機密メモリを保存することへの明示的な確認です。取得内容は秘密情報・認証情報を含み得ます。アーカイブはZstandard圧縮のみで暗号化しないため、合成データ以外を保存する場合は、保存先と配布先を含めて慎重に管理してください。
 
 取得はプロセス全体のスナップショットではありません。スレッドのCPUコンテキスト、全モジュール情報、ハンドル、レジストリ、配置照合、復元処理は含みません。`regions.json`の`restore_ready`は常に`false`です。`--memory-snapshot DIR`は取得済みフォルダーを`.sbxstate`の`memory/`へ格納する経路で、`.sbxbase`にはメモリデータを格納できません。メモリ取得フォルダーには有効な`regions.json`が必須です。メモリの保存・検証・展開は復元可能性を意味せず、実ボックスには適用しないでください。
 

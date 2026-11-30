@@ -22,7 +22,7 @@
 - 既存アーカイブAPIの回帰テストとして、既存pack出力が拒否され内容が保たれること、破損アーカイブの展開失敗後に出力先と一時ディレクトリが残らないことを追加。
 - 2026-11-30にLinux Releaseビルド、CTest（1/1）、日本語ファイル名を含むpack/verify/extract往復、0700展開先、既存展開先の拒否を確認。manifest版数・上限、target JSON構文、pack/verify合計サイズ一致、走査権限エラー、Windows禁止名・ASCII/非ASCII大小文字衝突、不可能なファイル階層の回帰テストも通過。
 - Windows Actions run [46426082833](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46426082833) でx86/x64双方のConfigure、Build、CTest（各4/4）、CLI smoke testが成功。新規メモリ取得CTestは両アーキテクチャでT1プロセスの既知メモリマーカー、取得後の正常終了、サイズ上限エラー後の再開・一時保存物除去を確認。これはCIランナー上の検証で、実機やSandboxie-Plusとの統合を確認したものではない。
-- 2026-11-30にWindows用の限定的メモリ取得試作を追加。指定した同一ユーザー／同一セッションのプロセスを一時停止し、最大2 GiB・1万領域のコミット済み`MEM_PRIVATE`ページを取得して、`regions.json`と領域バイナリを新規所有者保護ディレクトリへ公開する。アーカイブAPIとCLIは取得データを`.sbxstate`の`memory/`へ格納できる。スレッドCPU文脈、全モジュール、ハンドル、配置照合、復元は含まれず、`restore_ready:false`。メモリデータのアーカイブ往復・不正JSON／メタデータ欠落／`.sbxbase`拒否テストを追加し、Linux Release/CTestと合成データのCLI smoke testも通過。
+- 2026-11-30にWindows用の限定的メモリ取得試作を追加。指定した同一ユーザー／同一セッションのプロセスを一時停止し、最大2 GiB・1万保存領域・100万走査領域までのコミット済み`MEM_PRIVATE`ページを取得して、`regions.json`と領域バイナリを新規所有者保護ディレクトリへ公開する。読めなかった領域のオフセットを記録し、x64 Windows上で32-bit AgentからWoW64対象を取得する場合は64-bit PEB/TEBを安全に除外できないためfail-closedで拒否する。アーカイブAPIとCLIは取得データを`.sbxstate`の`memory/`へ格納できる。スレッドCPU文脈、全モジュール、ハンドル、配置照合、復元は含まれず、`restore_ready:false`。Windows CIでは取得フォルダからの`.sbxstate` pack/verify/extract往復、保存マーカー、scan limit、WoW64拒否を検証する。Linux Release/CTestと合成データのCLI smoke testも通過。
 - SandManの既存API・UI・レジストリハイブ経路については `docs/ANALYSIS.md` を参照。
 
 ## 未実装・未検証
@@ -33,7 +33,7 @@
 - `.sbxbase` 形式のアーカイブ作成はできるが、ベースラインの世代管理・直前バックアップ・危険操作確認・Reset/Registry Onlyは未実装。
 - GitHub-hosted Windows x64/x86でのビルド、単体テスト、CLIのpack/verify/extract実行は成功済み。ただし、Windows実機での手動実行、Win32/WoW64、Sandboxie内の権限・ファイルロック・Hiveアンロード、既存SandManとのエンドツーエンド動作は未確認。CI成功は実ボックスFreeze/Restoreの検証を意味しない。
 - ACL、NTFS代替データストリーム、ハードリンク、タイムスタンプ、ファイル属性、レジストリhiveの論理的一貫性は今回のアーカイブAPIでは保証しない。packはファイルシステムsnapshotではないため、入力は停止・アンロード済みで、処理中も他プロセスが変更しないテストコピーに限ること。
-- メモリの限定的取得だけを試作した。メモリ取得のWindows x86/x64 CIと実機検証、スレッドCPU文脈・全モジュール・ハンドルの保存、配置照合、メモリ／スレッド／ハンドル復元は未実装。G1〜G4は未実施。取得データは復元に使えず、Sandboxie実ボックスで有効化しない。
+- メモリの限定的取得だけを試作した。メモリ取得のWindows CIはコードレベル回帰を確認するもので、実機・Sandboxie実ボックス検証ではない。x64 Windows上の32-bit AgentによるWoW64取得は安全のため拒否する。スレッドCPU文脈・全モジュール・ハンドルの保存、配置照合、メモリ／スレッド／ハンドル復元は未実装。G1〜G4は未実施。取得データは復元に使えず、Sandboxie実ボックスで有効化しない。
 
 ## 安全ゲート
 

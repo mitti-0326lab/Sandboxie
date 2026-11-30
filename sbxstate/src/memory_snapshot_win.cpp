@@ -64,6 +64,11 @@ struct ThreadLayout {
     ULONG_PTR stack_limit{0};
 };
 
+struct ByteRange {
+    std::uint64_t offset{0};
+    std::uint64_t size{0};
+};
+
 struct RegionRecord {
     ULONG_PTR base{0};
     ULONG_PTR allocation_base{0};
@@ -73,6 +78,7 @@ struct RegionRecord {
     std::uint64_t skipped_bytes{0};
     std::uint64_t excluded_bytes{0};
     std::string file;
+    std::vector<ByteRange> unreadable_ranges;
 };
 
 ErrorInfo MakeError(ErrorCode code, const std::string& message, std::int64_t native = 0) {
@@ -81,6 +87,18 @@ ErrorInfo MakeError(ErrorCode code, const std::string& message, std::int64_t nat
 
 std::int64_t LastErrorCode() {
     return static_cast<std::int64_t>(GetLastError());
+}
+
+void AddUnreadableRange(RegionRecord& region, std::uint64_t offset, std::uint64_t size) {
+    if (size == 0) return;
+    if (!region.unreadable_ranges.empty()) {
+        ByteRange& previous = region.unreadable_ranges.back();
+        if (previous.offset + previous.size == offset) {
+            previous.size += size;
+            return;
+        }
+    }
+    region.unreadable_ranges.push_back(ByteRange{offset, size});
 }
 
 std::string HexAddress(ULONG_PTR value) {
@@ -186,6 +204,11 @@ bool GetArchitecture(HANDLE process, std::string& architecture, ErrorInfo& error
     const bool native_is_64 = native.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64;
     const bool target_is_64 = native_is_64 && target_wow64 == FALSE;
     const bool current_is_64 = native_is_64 && current_wow64 == FALSE;
+    if (native_is_64 && !current_is_64 && target_wow64 != FALSE) {
+        error = MakeError(ErrorCode::InvalidArgument,
+            "WoW64対象の64-bit PEB/TEBを安全に除外できないため、32-bit Agentからのメモリ取得を拒否しました");
+        return false;
+    }
     if (target_is_64 != current_is_64) {
         error = MakeError(ErrorCode::InvalidArgument, "対象と取得Agentのビット数が異なります。x86/x64を揃えてください");
         return false;
@@ -355,7 +378,14 @@ std::string BuildMetadata(const MemorySnapshotSummary& summary,
             << region.protect << ",\"file\":\"" << region.file
             << "\",\"saved_bytes\":" << region.saved_bytes
             << ",\"skipped_bytes\":" << region.skipped_bytes
-            << ",\"excluded_bytes\":" << region.excluded_bytes << "}";
+            << ",\"excluded_bytes\":" << region.excluded_bytes
+            << ",\"unreadable_ranges\":[";
+        for (std::size_t range_index = 0; range_index < region.unreadable_ranges.size(); ++range_index) {
+            if (range_index != 0) out << ',';
+            const ByteRange& range = region.unreadable_ranges[range_index];
+            out << "{\"offset\":" << range.offset << ",\"size\":" << range.size << "}";
+        }
+        out << "]}";
     }
     out << "]\n}\n";
     return out.str();
@@ -369,7 +399,8 @@ Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
     if (process == nullptr || process == INVALID_HANDLE_VALUE || destination_directory.empty()) {
         return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::InvalidArgument, "processと新規保存先を指定してください"));
     }
-    if (options.max_committed_private_bytes == 0 || options.max_regions == 0) {
+    if (options.max_committed_private_bytes == 0 || options.max_regions == 0 ||
+        options.max_regions_scanned == 0) {
         return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::InvalidArgument, "メモリ取得上限が不正です"));
     }
     const DWORD process_id = GetProcessId(process);
@@ -467,6 +498,13 @@ Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
             return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError, "対象アドレス空間の列挙に失敗しました" + resume_error, code));
         }
         ++summary.regions_scanned;
+        if (summary.regions_scanned > options.max_regions_scanned) {
+            const std::string resume_error = resume_with_error();
+            fs::remove_all(staging, ec);
+            return Result<MemorySnapshotSummary>::Failure(MakeError(
+                ErrorCode::LimitExceeded,
+                "アドレス空間の走査領域数が設定上限を超えました。保存は破棄しました" + resume_error));
+        }
         const ULONG_PTR base = reinterpret_cast<ULONG_PTR>(info.BaseAddress);
         if (info.RegionSize == 0 || base > std::numeric_limits<ULONG_PTR>::max() - info.RegionSize) {
             const std::string resume_error = resume_with_error();
@@ -510,6 +548,7 @@ Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
                 } else if (inaccessible) {
                     record.skipped_bytes += amount;
                     summary.bytes_skipped += amount;
+                    AddUnreadableRange(record, offset, amount);
                 } else {
                     SIZE_T read = 0;
                     const BOOL ok = ReadProcessMemory(process, reinterpret_cast<LPCVOID>(page_address),
@@ -518,6 +557,7 @@ Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
                     if (!ok || readable != amount) {
                         record.skipped_bytes += amount - readable;
                         summary.bytes_skipped += amount - readable;
+                        AddUnreadableRange(record, offset + readable, amount - readable);
                         if (readable == 0) SetLastError(ERROR_SUCCESS);
                     }
                     record.saved_bytes += readable;
@@ -565,7 +605,8 @@ Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
     const LONG resume_status = suspension.Resume();
     if (resume_status < 0) {
         fs::remove_all(staging, ec);
-        return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError, "メモリ取得後に対象プロセスを再開できません。NTSTATUSを確認してください", resume_status));
+        return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError,
+            "メモリ取得後に対象プロセスを再開できませんでした。停止状態が残っている可能性があります", resume_status));
     }
 
     const std::string metadata = BuildMetadata(summary, excluded, threads, regions);

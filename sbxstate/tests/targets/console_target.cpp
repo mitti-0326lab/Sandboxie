@@ -113,10 +113,17 @@ int wmain(int argc, wchar_t** argv) {
 #endif
 
     void* marker_allocation = nullptr;
+    void* unreadable_allocation = nullptr;
     if (allocate_memory_marker) {
         marker_allocation = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if (marker_allocation == nullptr) {
             std::wcerr << L"Could not allocate the memory capture test marker.\n";
+            return 1;
+        }
+        unreadable_allocation = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+        if (unreadable_allocation == nullptr) {
+            std::wcerr << L"Could not allocate the unreadable memory capture test page.\n";
+            VirtualFree(marker_allocation, 0, MEM_RELEASE);
             return 1;
         }
         constexpr char marker[] = "SBXSTATE_MEMORY_CAPTURE_TEST_MARKER_7F3A92C1";
@@ -148,5 +155,6 @@ int wmain(int argc, wchar_t** argv) {
         Sleep(1000);
     }
     if (marker_allocation != nullptr) VirtualFree(marker_allocation, 0, MEM_RELEASE);
+    if (unreadable_allocation != nullptr) VirtualFree(unreadable_allocation, 0, MEM_RELEASE);
     return 0;
 }
