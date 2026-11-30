@@ -46,6 +46,6 @@ SbxState extract <archive> <new-destination-dir>
 
 ## 未実装・次のゲート
 
-SandManの右クリックUI、プロセス追跡、box内Agent、ベースライン巻き戻し、Registry Only初期化、直前バックアップ、`.sbxbak`世代管理は未実装です。メモリ・スレッド・ハンドル復元も未実装で、G1〜G4は未検証です。メモリ復元が成立するまではTier Aのコピー・検証・安全な新規展開だけを対象にします。
+SandManの右クリックUI、プロセス追跡、box内Agent、実ボックス復元、ベースライン巻き戻し、Registry Only初期化、直前バックアップ、`.sbxbak`世代管理は未実装です。Windows向けASLR計測ツールとT1/T2/T3テスト対象は追加しましたが、実機の20回測定は未実施です。メモリ・スレッド・ハンドル復元も未実装で、G1〜G4は未検証です。メモリ復元が成立するまではTier Aのコピー・検証・安全な新規展開だけを対象にします。
 
-作業根拠は[実装調査](ANALYSIS.md)、判断・未検証事項は[DECISIONS.md](DECISIONS.md)、Windowsでの手動手順は[USER_TEST_STEP1.md](USER_TEST_STEP1.md)を参照してください。上流の公式リリースは[Sandboxie-PlusのGitHub Releases](https://github.com/sandboxie-plus/Sandboxie/releases)で確認できます。
+作業根拠は[実装調査](ANALYSIS.md)、判断・未検証事項は[DECISIONS.md](DECISIONS.md)、Windowsでの手動手順は[Step 1](USER_TEST_STEP1.md)と[ASLRスパイク](USER_TEST_STEP2_SPIKE.md)を参照してください。上流の公式リリースは[Sandboxie-PlusのGitHub Releases](https://github.com/sandboxie-plus/Sandboxie/releases)で確認できます。

@@ -60,7 +60,17 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
-          Copy-Item build/sbxstate-${{ matrix.arch }}/SbxState.exe out/
+          # SBXSTATE: Include the measurement utility and test targets for manual Windows validation.
+          $build = "build/sbxstate-${{ matrix.arch }}"
+          Copy-Item "$build/SbxState.exe" out/
+          Copy-Item "$build/SbxStateAslrSpike.exe" out/
+          Copy-Item "$build/SbxStateTestT1.exe" out/
+          Copy-Item "$build/SbxStateTestT2.exe" out/
+          Copy-Item "$build/SbxStateTestT1NoAslr.exe" out/
+          Copy-Item "$build/SbxStateTestT3.exe" out/
+          if (Test-Path "$build/sbxstate-aslr-spike-smoke.json") {
+            Copy-Item "$build/sbxstate-aslr-spike-smoke.json" out/
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: sbxstate-core-${{ matrix.arch }}-${{ github.sha }}

@@ -68,4 +68,45 @@ if(SBXSTATE_BUILD_TESTS)
     add_executable(sbxstate_tests tests/archive_tests.cpp)
     target_link_libraries(sbxstate_tests PRIVATE sbxstate::archive ${SBXSTATE_ZSTD_TARGET})
     add_test(NAME sbxstate_archive_tests COMMAND sbxstate_tests)
+
+    # SBXSTATE: Windows-only test targets for the ASLR layout measurement spike.
+    if(WIN32)
+        add_executable(sbxstate_aslr_spike tools/aslr_spike/aslr_spike.cpp)
+        add_executable(sbxstate_test_t1 tests/targets/console_target.cpp)
+        add_executable(sbxstate_test_t2 tests/targets/console_target.cpp)
+        target_compile_definitions(sbxstate_test_t2 PRIVATE SBXSTATE_TEST_T2=1)
+        add_executable(sbxstate_test_t1_noaslr tests/targets/console_target.cpp)
+        add_executable(sbxstate_test_t3 WIN32 tests/targets/gui_target.cpp)
+        target_link_libraries(sbxstate_test_t3 PRIVATE user32)
+
+        set_target_properties(sbxstate_aslr_spike PROPERTIES OUTPUT_NAME "SbxStateAslrSpike")
+        set_target_properties(sbxstate_test_t1 PROPERTIES OUTPUT_NAME "SbxStateTestT1")
+        set_target_properties(sbxstate_test_t2 PROPERTIES OUTPUT_NAME "SbxStateTestT2")
+        set_target_properties(sbxstate_test_t1_noaslr PROPERTIES OUTPUT_NAME "SbxStateTestT1NoAslr")
+        set_target_properties(sbxstate_test_t3 PROPERTIES OUTPUT_NAME "SbxStateTestT3")
+
+        if(MSVC)
+            target_link_options(sbxstate_test_t1_noaslr PRIVATE /DYNAMICBASE:NO)
+        endif()
+
+        add_test(NAME sbxstate_aslr_spike_smoke
+            COMMAND $<TARGET_FILE:sbxstate_aslr_spike>
+                    $<TARGET_FILE:sbxstate_test_t1>
+                    ${CMAKE_CURRENT_BINARY_DIR}/sbxstate-aslr-spike-smoke.json
+                    --runs 3 --retry-limit 2
+                    --fixed-target $<TARGET_FILE:sbxstate_test_t1_noaslr>)
+        set_tests_properties(sbxstate_aslr_spike_smoke PROPERTIES TIMEOUT 180)
+
+        if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+            set(SBXSTATE_PROCESS_ARCH x64)
+        else()
+            set(SBXSTATE_PROCESS_ARCH x86)
+        endif()
+        add_test(NAME sbxstate_aslr_spike_json
+            COMMAND ${CMAKE_COMMAND}
+                    "-DREPORT=${CMAKE_CURRENT_BINARY_DIR}/sbxstate-aslr-spike-smoke.json"
+                    "-DEXPECTED_ARCH=${SBXSTATE_PROCESS_ARCH}"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_spike_report.cmake")
+        set_tests_properties(sbxstate_aslr_spike_json PROPERTIES DEPENDS sbxstate_aslr_spike_smoke)
+    endif()
 endif()

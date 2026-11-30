@@ -155,6 +155,15 @@ std::string ReadText(const fs::path& path) {
     return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
 }
 
+// SBXSTATE: Check that failed archive operations do not leave staging paths behind.
+bool HasPathWithPrefix(const fs::path& parent, const std::string& prefix) {
+    std::error_code ec;
+    for (fs::directory_iterator it(parent, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().filename().string().rfind(prefix, 0) == 0) return true;
+    }
+    return static_cast<bool>(ec);
+}
+
 } // namespace
 
 int main() {
@@ -178,6 +187,14 @@ int main() {
     options.target_json = "{\"executable\":\"C:/Program Files/Test/test.exe\",\"arguments\":[],\"working_directory\":\"C:/Program Files/Test\",\"environment\":{}}";
     auto packed = sbxstate::PackDirectory(source.u8string(), archive.u8string(), options);
     Check(packed.ok, packed.ok ? "pack state archive" : "pack state archive: " + packed.error.message);
+    // SBXSTATE: An attempted overwrite must preserve the user's existing archive byte-for-byte.
+    if (packed.ok) {
+        const std::string original_archive = ReadText(archive);
+        auto duplicate_pack = sbxstate::PackDirectory(source.u8string(), archive.u8string(), options);
+        Check(!duplicate_pack.ok && duplicate_pack.error.code == sbxstate::ErrorCode::DestinationExists,
+              "pack refuses an existing archive output");
+        Check(ReadText(archive) == original_archive, "existing archive output remains unchanged after refused pack");
+    }
 
     auto verified = sbxstate::VerifyArchive(archive.u8string());
     Check(verified.ok, verified.ok ? "verify state archive" : "verify state archive: " + verified.error.message);
@@ -324,6 +341,13 @@ int main() {
             Check(!corruption.ok, "reject corrupted Zstandard/checksum data");
         } else Check(false, "prepare corruption test");
     } else Check(false, "copy archive for corruption test");
+
+    const fs::path corrupt_destination = root / "corrupt-extract-destination";
+    // SBXSTATE: Invalid input must not publish a destination or strand its staging directory.
+    auto corrupt_extract = sbxstate::ExtractArchive(corrupt.u8string(), corrupt_destination.u8string());
+    Check(!corrupt_extract.ok && !fs::exists(corrupt_destination), "corrupt archive does not publish an extraction destination");
+    Check(!HasPathWithPrefix(root, corrupt_destination.filename().string() + ".sbxstate-tmp-"),
+          "corrupt archive failure removes its staging directory");
 
     const fs::path attack = archives / "traversal.sbxstate";
     const fs::path attack_dest = root / "attack-destination";

@@ -1,0 +1,130 @@
+#include <windows.h>
+#include <winternl.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+struct ProcessBasicInfoCompat {
+    PVOID reserved1{};
+    PVOID peb_base_address{};
+    PVOID reserved2[2]{};
+    ULONG_PTR process_id{};
+    PVOID reserved3{};
+};
+
+using NtQueryInformationProcessFn = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+
+bool WriteLayoutReport(const std::wstring& output_path) {
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    const HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    const HMODULE user32 = LoadLibraryW(L"user32.dll");
+    const auto query = reinterpret_cast<NtQueryInformationProcessFn>(
+        ntdll == nullptr ? nullptr : GetProcAddress(ntdll, "NtQueryInformationProcess"));
+    if (query == nullptr || user32 == nullptr) return false;
+
+    ProcessBasicInfoCompat basic{};
+    ULONG returned = 0;
+    const LONG status = query(GetCurrentProcess(), 0, &basic,
+                              static_cast<ULONG>(sizeof(basic)), &returned);
+    if (status < 0 || basic.peb_base_address == nullptr) return false;
+
+    const auto* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+    const auto image = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+    const auto peb = reinterpret_cast<std::uintptr_t>(basic.peb_base_address);
+    const auto teb = reinterpret_cast<std::uintptr_t>(NtCurrentTeb());
+    const auto stack_base = reinterpret_cast<std::uintptr_t>(tib->StackBase);
+    const auto stack_limit = reinterpret_cast<std::uintptr_t>(tib->StackLimit);
+    const auto heap = reinterpret_cast<std::uintptr_t>(GetProcessHeap());
+
+    std::ofstream output(std::filesystem::path(output_path), std::ios::binary | std::ios::trunc);
+    if (!output) return false;
+    output << std::hex << image << '\t'
+           << reinterpret_cast<std::uintptr_t>(ntdll) << '\t'
+           << reinterpret_cast<std::uintptr_t>(kernel32) << '\t'
+           << reinterpret_cast<std::uintptr_t>(user32) << '\t'
+           << peb << '\t' << teb << '\t' << stack_base << '\t' << stack_limit << '\t' << heap << '\n';
+    output.flush();
+    return static_cast<bool>(output);
+}
+
+} // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    std::wstring report_path;
+    std::wstring append_path;
+    unsigned long seconds = 0;
+    for (int i = 1; i < argc; ++i) {
+        const std::wstring argument = argv[i];
+        if ((argument == L"--spike-report" || argument == L"--file" || argument == L"--seconds") && i + 1 < argc) {
+            const std::wstring value = argv[++i];
+            if (argument == L"--spike-report") report_path = value;
+            else if (argument == L"--file") append_path = value;
+            else {
+                try {
+                    if (value.empty() || std::any_of(value.begin(), value.end(),
+                        [](wchar_t character) { return character < L'0' || character > L'9'; })) {
+                        throw std::invalid_argument("not an unsigned decimal integer");
+                    }
+                    seconds = std::stoul(value);
+                }
+                catch (...) { std::wcerr << L"Invalid --seconds value.\n"; return 2; }
+            }
+        } else {
+            std::wcerr << L"Usage: SbxStateTestT1|T2 [--spike-report FILE] [--file FILE] [--seconds N]\n";
+            return 2;
+        }
+    }
+
+    if (!report_path.empty()) {
+        if (!WriteLayoutReport(report_path)) {
+            std::wcerr << L"Could not write the process-layout report.\n";
+            return 1;
+        }
+        return 0;
+    }
+
+    std::ofstream output;
+#ifdef SBXSTATE_TEST_T2
+    if (append_path.empty()) {
+        std::wcerr << L"T2 requires --file PATH so its append position can be inspected.\n";
+        return 2;
+    }
+    output.open(std::filesystem::path(append_path), std::ios::binary | std::ios::app);
+    if (!output) {
+        std::wcerr << L"Could not open the append file.\n";
+        return 1;
+    }
+#else
+    (void)append_path;
+#endif
+
+    std::vector<std::uint64_t> heap_state;
+    const auto started = std::chrono::steady_clock::now();
+    std::uint64_t count = 0;
+    while (seconds == 0 || count < seconds) {
+        ++count;
+        heap_state.push_back(count * 17U + 3U);
+        const std::string line = "count=" + std::to_string(count) +
+                                 " heap-items=" + std::to_string(heap_state.size());
+        std::cout << line << '\n' << std::flush;
+#ifdef SBXSTATE_TEST_T2
+        output << line << '\n' << std::flush;
+        if (!output) {
+            std::wcerr << L"Append write failed.\n";
+            return 1;
+        }
+#endif
+        if (seconds != 0 && std::chrono::steady_clock::now() - started >= std::chrono::seconds(seconds)) break;
+        Sleep(1000);
+    }
+    return 0;
+}

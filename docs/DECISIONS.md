@@ -18,6 +18,8 @@
 - 出力一時ファイルは排他的に作成し、上書きしないrenameで確定。展開先はPOSIXでは0700、Windowsでは所有者専用の保護ACLを持つ一時ディレクトリとし、各ファイルを排他的・no-followで作成する。検証後にのみ新しい出力先へ原子的に移し、既存先は上書きしない。
 - `target.json`はpack時・verify/extract時の双方でUTF-8のJSONオブジェクトとして構文検証。pack/verifyの合計非圧縮サイズ制限にはmanifestとtargetも含める。POSIX上でもUnicode対応ロケールでWindows互換の大小文字衝突を照合し、必要なロケールがない場合は非ASCIIパスをfail-closedで拒否する。
 - Windows x64/x86用のActionsワークフローと、LinuxローカルのCTestを追加。
+- Step 2の先行作業として、Windows向けASLRスパイクCLI、単一スレッドT1/T2、GUI T3のテスト対象、`/DYNAMICBASE:NO`専用T1を追加。CIでは短い計測スモークを実行し、x86/x64それぞれの成果物にツールとターゲットを含める設定にした。20回の実機測定は未実施で、結果は`docs/SPIKE_RESULT.md`と`docs/USER_TEST_STEP2_SPIKE.md`に記録。
+- 既存アーカイブAPIの回帰テストとして、既存pack出力が拒否され内容が保たれること、破損アーカイブの展開失敗後に出力先と一時ディレクトリが残らないことを追加。
 - 2026-11-30にLinux Releaseビルド、CTest（1/1）、日本語ファイル名を含むpack/verify/extract往復、0700展開先、既存展開先の拒否を確認。manifest版数・上限、target JSON構文、pack/verify合計サイズ一致、走査権限エラー、Windows禁止名・ASCII/非ASCII大小文字衝突、不可能なファイル階層の回帰テストも通過。
 - Windows Actions run [46417618016](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46417618016) でx86/x64双方のConfigure、Build、CTest、CLI成果物収集に成功。加えてWindows上でCLIを実行し、pack→verify→extract後のファイル内容一致まで確認。Windowsパス区切りをアーカイブ形式向けのスラッシュに正規化する修正を含む。
 - SandManの既存API・UI・レジストリハイブ経路については `docs/ANALYSIS.md` を参照。
@@ -25,6 +27,7 @@
 ## 未実装・未検証
 
 - SandManの右クリックメニュー、ターゲット選択、プロセス追跡、名前付きパイプAgent、box内起動、進捗ダイアログとの接続は未実装。
+- ASLRスパイク計測プログラムは追加したが、Windows実機のx64／x86それぞれ20回の測定は未実施。記録対象も指定した主要DLLとPEB/TEB/スタック/ヒープに限られ、全DLL一覧やメモリ復元の成立を証明しない。
 - CLIは任意ディレクトリをアーカイブして検証・展開するだけで、Sandboxieサービスに対してプロセス終了を命じたり、RegHiveのアンロードを待ったり、実際のFileRootPathへ差し戻したりはしない。実ボックスに対するFreeze/Restore操作として扱ってはならない。
 - `.sbxbase` 形式のアーカイブ作成はできるが、ベースラインの世代管理・直前バックアップ・危険操作確認・Reset/Registry Onlyは未実装。
 - GitHub-hosted Windows x64/x86でのビルド、単体テスト、CLIのpack/verify/extract実行は成功済み。ただし、Windows実機での手動実行、Win32/WoW64、Sandboxie内の権限・ファイルロック・Hiveアンロード、既存SandManとのエンドツーエンド動作は未確認。CI成功は実ボックスFreeze/Restoreの検証を意味しない。
