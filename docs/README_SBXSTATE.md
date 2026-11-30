@@ -24,7 +24,7 @@ cmake --build build/sbxstate
 ctest --test-dir build/sbxstate --output-on-failure
 ```
 
-Linux ReleaseビルドとCTest（1/1）は通過済みで、Tier Aの暗黙親ディレクトリ、アーカイブ差し替え、公開／ロールバック／cleanup失敗注入も含みます。メモリ取得のx64回帰試験は[run 46447049512](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46447049512)で成功し、private／書き込み可能image／mappedのマーカー、ゼロページ、スレッド`CONTEXT`、`modules.json`、`handles.json`、ハンドル上限拒否、アーカイブ往復を検証しました。一方、Tier Aを含む最新[run 46452130224](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46452130224)はx86/x64のBuild・CTest・Probe後、CLI smoke testで復元後DACL不一致のため失敗しました。現在の修正はWindows CI未確認です。x86 CIはx64 Windows上のWoW64取得を安全に拒否する経路を検証しており、ネイティブx86 Windowsでの取得試験ではありません。いずれのCIもSandboxie実機・SandMan統合を示すものではありません。
+Linux ReleaseビルドとCTest（1/1）は通過済みで、Tier Aの暗黙親ディレクトリ、アーカイブ差し替え、公開／ロールバック／cleanup失敗注入も含みます。メモリ取得試作のx64回帰試験は[run 46447049512](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46447049512)で成功し、private／書き込み可能image／mappedのマーカー、ゼロページ、スレッド`CONTEXT`、`modules.json`、`handles.json`、ハンドル上限拒否、アーカイブ往復を検証しました。Tier Aを含む最新Windows x86/x64 [run 46457657450](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46457657450)はBuild・CTest・Probe・CLI smoke testが成功し、元ルート`D:PAI`の一致、子ファイルへの継承ACE、非継承ACEの非伝播を確認しました。x86 CIはx64 Windows上のWoW64取得を安全に拒否する経路の試験であり、ネイティブx86 Windowsでの取得ではありません。いずれのCIもSandboxie実機・SandMan統合を示すものではありません。
 
 ## CLI
 
@@ -48,10 +48,10 @@ Windowsの`capture-memory`は、指定PIDのプロセスを一時停止し、コ
 
 実ボックスから保存する前に、Sandboxieの既存操作でボックス内プロセスを終了し、サービスがレジストリハイブをアンロードしたことを確認してください。このCLIはその状態を確認できません。ライブの`RegHive`や使用中のファイルを直接パックしないでください。packはファイルシステムsnapshotではないため、処理中に他プロセスが入力フォルダーを書き換えない状態にしてください。
 
-`extract`はアーカイブ全体（`manifest.json`、`target.json`、`box/`）を新しい場所へ展開します。Tier Aの`restore-tier-a`は検証済みの`box/`を所有者専用の一時ステージへ展開し、旧ディレクトリを同じ親の`.sbxbak-*`に退避してからステージを原子的に公開します。公開後に旧ルートのDACL（Windows、保護状態を含む）またはPOSIX rwx権限を適用し、適用失敗時はロールバックを試みます。`memory/`は適用せず、対象プロセスも起動しません。ファイル単位のACL、NTFS代替データストリーム、ハードリンク、タイムスタンプ、属性、POSIXの所有者・グループ・ACLは保存しません。これはSandboxie統合前のプロトタイプで、実際の`FileRootPath`へは使わないでください。CLIはパストラバーサル、Windows禁止名・ASCII/Unicode大小文字衝突、symlink/reparse point、不可能なファイル階層を拒否し、サイズ・件数に上限を設けています。
+`extract`はアーカイブ全体（`manifest.json`、`target.json`、`box/`）を新しい場所へ展開します。Tier Aの`restore-tier-a`は検証済みの`box/`を所有者専用の一時ステージへ展開し、旧ディレクトリを同じ親の`.sbxbak-*`に退避してからステージを原子的に公開します。公開後、Windowsでは`SetNamedSecurityInfoW`で旧ルートのDACLと保護状態を適用し、継承可能なACEを復元済みの子へ伝播します。Linuxでは旧ルートのPOSIX rwx権限を適用します。適用失敗時はロールバックを試みます。`memory/`は適用せず、対象プロセスも起動しません。ファイル単位のACL、NTFS代替データストリーム、ハードリンク、タイムスタンプ、属性、POSIXの所有者・グループ・ACLは保存しません。これはSandboxie統合前のプロトタイプで、実際の`FileRootPath`へは使わないでください。CLIはパストラバーサル、Windows禁止名・ASCII/Unicode大小文字衝突、symlink/reparse point、不可能なファイル階層を拒否し、サイズ・件数に上限を設けています。
 
 ## 未実装・次のゲート
 
-SandManの右クリックUI、プロセス追跡、box内Agent、Sandboxie連携した実ボックス復元、ベースライン巻き戻し、Registry Only初期化、直前バックアップの世代管理は未実装です。現在のTier Aは独立CLIの差し替えプロトタイプに限られ、停止・Hiveアンロードの実測、Sandboxie設定の`FileRootPath`連携、Windows CIでの新DACL方式確認、Windows実機確認は未完了です。Windows向けASLR計測ツールとT1/T2/T3テスト対象は追加しましたが、x86/x64実機の各20回測定は未実施です。メモリ取得はスパースゼロページ・標準スレッドコンテキスト・全ロード済みモジュール一覧と、型・名前・File位置を含むベストエフォートの`handles.json`までを記録します（既定4096件、システム表256 MiB、1ハンドル1秒・全体30秒の経過時間予算）。同期NTシステム表照会自体は強制中断できず、返ってきた時点で予算超過を検出します。停止しない照会ワーカーが出た場合は、そのプロセス内で以後のハンドル取得を無効にしてワーカーが累積しないようにします。Windows x86/x64 CI [run 46447049512](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46447049512)はメモリ試作までの成功記録です。Tier Aを含む後続[run 46452130224](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46452130224)はDACL比較で失敗し、修正後のCI待ちです。ハンドル復元、XSTATE/WoW64ネイティブ側コンテキスト、配置照合とメモリ／スレッド復元は未実装です。mapped共有性も維持されません。G1〜G4は未検証で、仕様書の全要素が揃うまでは作業を完了扱いにしません。
+SandManの右クリックUI、プロセス追跡、box内Agent、Sandboxie連携した実ボックス復元、ベースライン巻き戻し、Registry Only初期化、直前バックアップの世代管理は未実装です。現在のTier Aは独立CLIの差し替えプロトタイプに限られ、停止・Hiveアンロードの実測、Sandboxie設定の`FileRootPath`連携、Windows実機確認は未完了です。Windows CI [run 46457657450](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46457657450)では新DACL方式のx86/x64 Build・CTest・Probe・CLI smoke testが成功しましたが、これは実ボックス・Windows実機の動作保証ではありません。Tier Aの失敗注入はLinuxでのみ確認しています。Windows向けASLR計測ツールとT1/T2/T3テスト対象は追加しましたが、x86/x64実機の各20回測定は未実施です。メモリ取得はスナップショット試作に限られ、ハンドル復元、XSTATE/WoW64ネイティブ側コンテキスト、配置照合とメモリ／スレッド復元は未実装です。mapped共有性も維持されません。G1〜G4は未検証で、仕様書の全要素が揃うまでは作業を完了扱いにしません。
 
 作業根拠は[実装調査](ANALYSIS.md)、判断・未検証事項は[DECISIONS.md](DECISIONS.md)、Windowsでの手動手順は[Step 1](USER_TEST_STEP1.md)と[ASLRスパイク](USER_TEST_STEP2_SPIKE.md)を参照してください。上流の公式リリースは[Sandboxie-PlusのGitHub Releases](https://github.com/sandboxie-plus/Sandboxie/releases)で確認できます。
