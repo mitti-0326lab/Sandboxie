@@ -6,7 +6,7 @@
 - 上流: `sandboxie-plus/Sandboxie` の `master`、HEAD `e68df2f9564c396c749dbaf122b6fb3735a439c1`（2026-11-27）
 - 公式リリースページで確認できる最新リリース表示は v1.19.1 / 5.74.1 だが、ユーザーが実際に使っているSandboxie-Plusの版は未確認。実機版との互換性を保証するものではない。
 - 最初に試した `v5.40.1` タグは2020年のSandboxie Classicコードで、SandManを含まないため破棄し、現行masterを作業基準に変更した。
-- GitHub専用連携CLIはアカウント `mitti-0326lab` として利用。公開フォーク [mitti-0326lab/Sandboxie](https://github.com/mitti-0326lab/Sandboxie) の `custom/sbxstate` にpush済み。最新のWindows x64/x86 Configure・Build・CTest・Probe自己試験・CLI smoke test成功run: [46433226739](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46433226739)。Probeは子終了と作業ディレクトリ削除の成功をCIで確認し、削除失敗はJSON/stderrと終了コードに反映する。
+- GitHub専用連携CLIはアカウント `mitti-0326lab` として利用。公開フォーク [mitti-0326lab/Sandboxie](https://github.com/mitti-0326lab/Sandboxie) の `custom/sbxstate` にpush済み。最新のWindows x64/x86 Configure・Build・CTest・Probe自己試験・CLI smoke test成功run: [46436169680](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46436169680)。ASLR JSON v2の通常版／`/DYNAMICBASE:NO`版で全サンプルの全ロード済みモジュール一覧を検査するCTestもx64/x86双方で成功した。Probeは子終了と作業ディレクトリ削除の成功をCIで確認し、削除失敗はJSON/stderrと終了コードに反映する。
 
 ## 実装範囲
 

@@ -24,7 +24,7 @@ cmake --build build/sbxstate
 ctest --test-dir build/sbxstate --output-on-failure
 ```
 
-Linux ReleaseビルドとCTest（1/1）、合成メモリデータのCLI pack→verify→extract往復は通過済みです。Windows x86/x64のConfigure、Build、CTest、Probe自己試験、CLI smoke testは[GitHub Actions run 46433226739](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46433226739)で成功しました。Probe自己試験では子プロセスの終了確認と一時作業ディレクトリの削除も検証します。x64 CIではT1子プロセスの既知メモリマーカー、PAGE_NOACCESS未読ページの正確なoffset/size、上限エラー時の後始末、取得データを含む`.sbxstate`往復を検証しています。x86 CIはx64 Windows上でWoW64取得を安全に拒否する動作を検証しており、ネイティブx86 Windowsでの取得試験ではありません。これはCIランナー上の試験であり、Sandboxie内の権限・Windows実機・SandMan統合の動作を示すものではありません。
+Linux ReleaseビルドとCTest（1/1）、合成メモリデータのCLI pack→verify→extract往復は通過済みです。Windows x86/x64のConfigure、Build、CTest、Probe自己試験、CLI smoke testは[GitHub Actions run 46436169680](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46436169680)で成功しました。ASLR JSON v2の通常版／`/DYNAMICBASE:NO`版について、各サンプルの全モジュール一覧もx86/x64双方のCTestで検査しました。Probe自己試験では子プロセスの終了確認と一時作業ディレクトリの削除も検証します。x64 CIではT1子プロセスの既知メモリマーカー、PAGE_NOACCESS未読ページの正確なoffset/size、上限エラー時の後始末、取得データを含む`.sbxstate`往復を検証しています。x86 CIはx64 Windows上でWoW64取得を安全に拒否する動作を検証しており、ネイティブx86 Windowsでの取得試験ではありません。これはCIランナー上の試験であり、Sandboxie内の権限・Windows実機・SandMan統合の動作を示すものではありません。
 
 ## CLI
 
