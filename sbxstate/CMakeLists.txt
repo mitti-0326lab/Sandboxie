@@ -66,8 +66,24 @@ endif()
 
 if(SBXSTATE_BUILD_TESTS)
     enable_testing()
+    # SBXSTATE: Keep restore failure injection isolated from the production library and CLI.
+    add_library(libsbxstate_test STATIC src/archive.cpp)
+    target_include_directories(libsbxstate_test PUBLIC include)
+    target_link_libraries(libsbxstate_test PRIVATE ${SBXSTATE_ZSTD_TARGET} ${SBXSTATE_CRYPTO_LIBS})
+    target_compile_features(libsbxstate_test PUBLIC cxx_std_17)
+    target_compile_definitions(libsbxstate_test PRIVATE SBXSTATE_ENABLE_TEST_HOOKS)
+    if(WIN32)
+        target_compile_definitions(libsbxstate_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    endif()
+    if(MSVC)
+        target_compile_options(libsbxstate_test PRIVATE /W4 /permissive- /EHsc)
+    else()
+        target_compile_options(libsbxstate_test PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
+    endif()
+
     add_executable(sbxstate_tests tests/archive_tests.cpp)
-    target_link_libraries(sbxstate_tests PRIVATE sbxstate::archive ${SBXSTATE_ZSTD_TARGET})
+    target_compile_definitions(sbxstate_tests PRIVATE SBXSTATE_ENABLE_TEST_HOOKS)
+    target_link_libraries(sbxstate_tests PRIVATE libsbxstate_test ${SBXSTATE_ZSTD_TARGET})
     add_test(NAME sbxstate_archive_tests COMMAND sbxstate_tests)
 
     # SBXSTATE: Windows-only test targets for the ASLR layout measurement spike.

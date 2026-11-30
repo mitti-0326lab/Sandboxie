@@ -108,6 +108,18 @@ struct TierARestoreOptions {
     VerifyOptions verification{};
 };
 
+#if defined(SBXSTATE_ENABLE_TEST_HOOKS)
+enum class TierARestoreTestFault : std::uint32_t {
+    Publish = 1u << 0,
+    RootSecurity = 1u << 1,
+    Rollback = 1u << 2,
+    Cleanup = 1u << 3,
+    ReplaceArchiveAfterVerification = 1u << 4
+};
+void SetTierARestoreTestFaultMaskForTesting(std::uint32_t mask) noexcept;
+void SetTierARestoreTestArchiveReplacementForTesting(const std::string& replacement_path);
+#endif
+
 struct TierARestoreSummary {
     ArchiveKind kind{ArchiveKind::State};
     bool previous_box_backed_up{false};
@@ -151,12 +163,12 @@ Result<void> ExtractArchive(const std::string& archive_file,
 // process in the box and ensure RegHive/RegHive.LOG* are unloaded first. If the
 // destination exists, it is atomically moved to a unique sibling .sbxbak-* path
 // before the staged box tree is published. On publish failure a rollback is
-// attempted; if rollback also fails, the old tree remains at the reported backup.
+// attempted; root-security application failures also trigger rollback. If rollback
+// fails, the old tree remains at the reported backup path.
 // Per-file ACLs/metadata are not stored by this archive format; the existing root
-// DACL (Windows) or rwx mode (POSIX) is reused for the staged tree. This primitive is not yet integrated with
-// Sandboxie settings, process control, or SandMan UI.
-// destination_box_directory must already exist as a normal directory; its DACL
-// is used to protect the Windows staging tree and its replacement contents.
+// DACL (Windows) or rwx mode (POSIX) is applied after publishing the private stage.
+// This primitive is not yet integrated with Sandboxie settings, process control,
+// or SandMan UI. destination_box_directory must already exist as a normal directory.
 Result<TierARestoreSummary> RestoreTierAFromArchive(
     const std::string& archive_file,
     const std::string& destination_box_directory,

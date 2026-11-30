@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <array>
+#if defined(SBXSTATE_ENABLE_TEST_HOOKS)
+#include <atomic>
+#endif
 #include <cerrno>
 #include <chrono>
 #include <cctype>
@@ -60,6 +63,22 @@ constexpr std::array<std::uint8_t, 8> kMagic{{'S', 'B', 'X', 'S', 'T', 'A', 'T',
 constexpr std::uint32_t kFormatVersion = 1;
 constexpr std::size_t kIoChunk = 128 * 1024;
 using Digest = std::array<std::uint8_t, 32>;
+#if defined(SBXSTATE_ENABLE_TEST_HOOKS)
+std::atomic<std::uint32_t> g_tier_a_test_fault_mask{0};
+std::string g_tier_a_test_archive_replacement;
+
+bool ConsumeTierARestoreTestFault(TierARestoreTestFault fault) {
+    const std::uint32_t bit = static_cast<std::uint32_t>(fault);
+    std::uint32_t current = g_tier_a_test_fault_mask.load(std::memory_order_relaxed);
+    while ((current & bit) != 0) {
+        if (g_tier_a_test_fault_mask.compare_exchange_weak(
+                current, current & ~bit, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
 
 ErrorInfo MakeError(ErrorCode code, const std::string& message, std::int64_t native_code = 0) {
     return ErrorInfo{code, native_code, message};
@@ -740,10 +759,10 @@ bool CreatePrivateDirectory(const fs::path& path, std::error_code& ec) {
 #endif
 }
 
-bool CreateRestoreStagingDirectory(const fs::path& path, const fs::path& security_template, std::error_code& ec) {
+bool ApplyRestoreRootSecurity(const fs::path& path, const fs::path& security_template, std::error_code& ec) {
 #ifdef _WIN32
-    // Apply the current box's DACL atomically at creation. This prevents a more
-    // permissive parent ACL from exposing the staging tree or changing access.
+    // Keep the extracted tree private until it has been atomically published.
+    // Then apply the old root DACL and its inheritance-protection state.
     DWORD descriptor_size = 0;
     if (!GetFileSecurityW(security_template.c_str(), DACL_SECURITY_INFORMATION, nullptr, 0, &descriptor_size) &&
         GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
@@ -770,17 +789,23 @@ bool CreateRestoreStagingDirectory(const fs::path& path, const fs::path& securit
         return false;
     }
     (void)dacl_defaulted;
-    SECURITY_ATTRIBUTES attributes{};
-    attributes.nLength = sizeof(attributes);
-    attributes.lpSecurityDescriptor = descriptor.data();
-    attributes.bInheritHandle = FALSE;
-    if (CreateDirectoryW(path.c_str(), &attributes) == 0) {
-        const DWORD error = GetLastError();
-        if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) ec = std::make_error_code(std::errc::file_exists);
-        else ec = std::error_code(static_cast<int>(error), std::system_category());
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    if (!GetSecurityDescriptorControl(reinterpret_cast<PSECURITY_DESCRIPTOR>(descriptor.data()), &control, &revision)) {
+        ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+        return false;
+    }
+    SECURITY_INFORMATION security_information = DACL_SECURITY_INFORMATION;
+    security_information |= (control & SE_DACL_PROTECTED) != 0
+        ? PROTECTED_DACL_SECURITY_INFORMATION
+        : UNPROTECTED_DACL_SECURITY_INFORMATION;
+    if (!SetFileSecurityW(path.c_str(), security_information,
+                          reinterpret_cast<PSECURITY_DESCRIPTOR>(descriptor.data()))) {
+        ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
         return false;
     }
     ec.clear();
+    (void)revision;
     return true;
 #else
     struct stat template_status{};
@@ -793,14 +818,8 @@ bool CreateRestoreStagingDirectory(const fs::path& path, const fs::path& securit
         return false;
     }
     const mode_t mode = static_cast<mode_t>(template_status.st_mode & 0777);
-    if (::mkdir(path.c_str(), mode) != 0) {
-        ec = std::error_code(errno, std::generic_category());
-        return false;
-    }
     if (::chmod(path.c_str(), mode) != 0) {
-        const int error = errno;
-        (void)::rmdir(path.c_str());
-        ec = std::error_code(error, std::generic_category());
+        ec = std::error_code(errno, std::generic_category());
         return false;
     }
     ec.clear();
@@ -1618,6 +1637,16 @@ Result<void> WriteSourceEntry(ZstdWriter& writer, const Entry& entry, std::uint6
 
 } // namespace
 
+#if defined(SBXSTATE_ENABLE_TEST_HOOKS)
+void SetTierARestoreTestFaultMaskForTesting(std::uint32_t mask) noexcept {
+    g_tier_a_test_fault_mask.store(mask, std::memory_order_relaxed);
+}
+
+void SetTierARestoreTestArchiveReplacementForTesting(const std::string& replacement_path) {
+    g_tier_a_test_archive_replacement = replacement_path;
+}
+#endif
+
 Result<void> PackDirectory(const std::string& source_directory,
                            const std::string& archive_file,
                            const PackOptions& options) {
@@ -1829,9 +1858,11 @@ Result<TierARestoreSummary> RestoreTierAFromArchive(
     if (!verified.ok) return Result<TierARestoreSummary>::Failure(verified.error);
     bool has_box_directory = false;
     std::uint64_t box_payload_bytes = 0;
+    std::set<std::string> explicit_box_directories;
     for (const auto& entry : verified.value.entries) {
         if (entry.path == "box" && entry.is_directory) has_box_directory = true;
         if (entry.path == "box" || entry.path.rfind("box/", 0) == 0) {
+            if (entry.is_directory) explicit_box_directories.insert(entry.path);
             if (entry.size > std::numeric_limits<std::uint64_t>::max() - box_payload_bytes) {
                 return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::LimitExceeded, "box/の展開サイズが上限を超えます"));
             }
@@ -1887,15 +1918,38 @@ Result<TierARestoreSummary> RestoreTierAFromArchive(
         }
         estimated_allocation += entry_allocation;
     }
+    std::set<std::string> implicit_box_directories;
+    for (const auto& entry : verified.value.entries) {
+        if (entry.path != "box" && entry.path.rfind("box/", 0) != 0) continue;
+        std::size_t separator = entry.path.find('/');
+        while (separator != std::string::npos) {
+            const std::string parent_path = entry.path.substr(0, separator);
+            if (explicit_box_directories.find(parent_path) == explicit_box_directories.end()) {
+                implicit_box_directories.insert(parent_path);
+            }
+            separator = entry.path.find('/', separator + 1);
+        }
+    }
+    for (const auto& ignored_directory : implicit_box_directories) {
+        (void)ignored_directory;
+        if (allocation_unit > std::numeric_limits<std::uint64_t>::max() / 2) {
+            return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::LimitExceeded, "暗黙の親ディレクトリを含む割当見積もりが上限を超えます"));
+        }
+        const std::uint64_t directory_allocation = allocation_unit * 2;
+        if (directory_allocation > std::numeric_limits<std::uint64_t>::max() - estimated_allocation) {
+            return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::LimitExceeded, "暗黙の親ディレクトリを含む割当見積もりが上限を超えます"));
+        }
+        estimated_allocation += directory_allocation;
+    }
     if (disk.available < estimated_allocation) {
-        return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::InsufficientSpace, "クラスタ丸め・各エントリの管理領域・1 MiBの予備領域を含む復元容量が不足しています"));
+        return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::InsufficientSpace, "クラスタ丸め・明示／暗黙の各ディレクトリ・各エントリの管理領域・1 MiBの予備領域を含む復元容量が不足しています"));
     }
 
     fs::path staging;
     bool staging_created = false;
     for (int attempt = 0; attempt < 32; ++attempt) {
         staging = parent / fs::u8path(destination.filename().u8string() + RandomSuffix());
-        if (CreateRestoreStagingDirectory(staging, destination, ec)) { staging_created = true; break; }
+        if (CreatePrivateDirectory(staging, ec)) { staging_created = true; break; }
         if (ec != std::errc::file_exists) {
             return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::IoError, "復元ステージを作成できません: " + ec.message(), ec.value()));
         }
@@ -1909,6 +1963,19 @@ Result<TierARestoreSummary> RestoreTierAFromArchive(
         return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::UnsafePath, "復元ステージが通常のディレクトリではありません", ec.value()));
     }
 
+#if defined(SBXSTATE_ENABLE_TEST_HOOKS)
+    if (ConsumeTierARestoreTestFault(TierARestoreTestFault::ReplaceArchiveAfterVerification)) {
+        std::error_code replace_ec;
+        fs::copy_file(fs::u8path(g_tier_a_test_archive_replacement), fs::u8path(archive_file),
+                      fs::copy_options::overwrite_existing, replace_ec);
+        if (replace_ec) {
+            std::error_code cleanup_ec;
+            fs::remove_all(staging, cleanup_ec);
+            return Result<TierARestoreSummary>::Failure(MakeError(
+                ErrorCode::IoError, "検証後の差し替え試験用アーカイブを配置できません: " + replace_ec.message(), replace_ec.value()));
+        }
+    }
+#endif
     auto materialized = ProcessArchive(fs::u8path(archive_file), options.verification, &staging, true);
     if (!materialized.ok) {
         std::error_code cleanup_ec;
@@ -1929,8 +1996,8 @@ Result<TierARestoreSummary> RestoreTierAFromArchive(
         fs::remove_all(staging, cleanup_ec);
         return Result<TierARestoreSummary>::Failure(MakeError(ErrorCode::IntegrityError, "検証後にアーカイブが差し替わったか内容が変化しました。復元を中止しました"));
     }
-    // Tier A maps archive box/ directly onto the protected staging root so its
-    // root security descriptor is the one atomically published at destination.
+    // Tier A maps archive box/ directly onto a private staging root. The old
+    // root security policy is applied only after this tree is published.
     const fs::path staged_box = staging;
     if (!fs::is_directory(staged_box, ec) || ec || HasReparsePoint(staged_box)) {
         std::error_code cleanup_ec;
@@ -1958,16 +2025,35 @@ Result<TierARestoreSummary> RestoreTierAFromArchive(
         }
     }
 
-    if (!AtomicRenameNoReplace(staging, destination, ec)) {
+    bool published = false;
+#if defined(SBXSTATE_ENABLE_TEST_HOOKS)
+    if (ConsumeTierARestoreTestFault(TierARestoreTestFault::Publish)) {
+        ec = std::make_error_code(std::errc::io_error);
+    } else {
+        published = AtomicRenameNoReplace(staging, destination, ec);
+    }
+#else
+    published = AtomicRenameNoReplace(staging, destination, ec);
+#endif
+    if (!published) {
         const std::error_code publish_ec = ec;
         if (previous_box_backed_up) {
             std::error_code rollback_ec;
-            if (!AtomicRenameNoReplace(backup, destination, rollback_ec)) {
-                std::error_code cleanup_ec;
-                fs::remove_all(staging, cleanup_ec);
+            bool rolled_back = false;
+#if defined(SBXSTATE_ENABLE_TEST_HOOKS)
+            if (ConsumeTierARestoreTestFault(TierARestoreTestFault::Rollback)) {
+                rollback_ec = std::make_error_code(std::errc::io_error);
+            } else {
+                rolled_back = AtomicRenameNoReplace(backup, destination, rollback_ec);
+            }
+#else
+            rolled_back = AtomicRenameNoReplace(backup, destination, rollback_ec);
+#endif
+            if (!rolled_back) {
                 return Result<TierARestoreSummary>::Failure(MakeError(
                     ErrorCode::IoError,
                     "新しいbox/の公開とロールバックに失敗しました。旧ボックスはバックアップに保持: " + backup.u8string() +
+                        "; 非公開の新ステージも保持: " + staging.u8string() +
                         "; publish=" + publish_ec.message() + "; rollback=" + rollback_ec.message(),
                     rollback_ec.value()));
             }
@@ -1978,6 +2064,69 @@ Result<TierARestoreSummary> RestoreTierAFromArchive(
             ErrorCode::IoError,
             "新しいbox/を原子的に公開できませんでした。既存状態はロールバック済みです: " + publish_ec.message(),
             publish_ec.value()));
+    }
+
+    bool root_security_applied = false;
+    if (previous_box_backed_up) {
+#if defined(SBXSTATE_ENABLE_TEST_HOOKS)
+        if (ConsumeTierARestoreTestFault(TierARestoreTestFault::RootSecurity)) {
+            ec = std::make_error_code(std::errc::permission_denied);
+        } else {
+            root_security_applied = ApplyRestoreRootSecurity(destination, backup, ec);
+        }
+#else
+        root_security_applied = ApplyRestoreRootSecurity(destination, backup, ec);
+#endif
+    }
+    if (!previous_box_backed_up || !root_security_applied) {
+        const std::error_code security_ec = previous_box_backed_up
+            ? ec
+            : std::make_error_code(std::errc::state_not_recoverable);
+        std::error_code stage_move_ec;
+        if (!AtomicRenameNoReplace(destination, staging, stage_move_ec)) {
+            return Result<TierARestoreSummary>::Failure(MakeError(
+                ErrorCode::IoError,
+                "新しいbox/のルート権限適用に失敗し、非公開ステージへ戻せません。旧ボックスのバックアップは保持: " +
+                    backup.u8string() + "; security=" + security_ec.message() + "; stage-move=" + stage_move_ec.message(),
+                stage_move_ec.value()));
+        }
+        std::error_code rollback_ec;
+        bool rolled_back = false;
+#if defined(SBXSTATE_ENABLE_TEST_HOOKS)
+        if (ConsumeTierARestoreTestFault(TierARestoreTestFault::Rollback)) {
+            rollback_ec = std::make_error_code(std::errc::io_error);
+        } else {
+            rolled_back = AtomicRenameNoReplace(backup, destination, rollback_ec);
+        }
+#else
+        rolled_back = AtomicRenameNoReplace(backup, destination, rollback_ec);
+#endif
+        if (!rolled_back) {
+            return Result<TierARestoreSummary>::Failure(MakeError(
+                ErrorCode::IoError,
+                "新しいbox/のルート権限適用とロールバックに失敗しました。旧ボックスはバックアップに保持: " +
+                    backup.u8string() + "; 新しいステージは保持: " + staging.u8string() +
+                    "; security=" + security_ec.message() + "; rollback=" + rollback_ec.message(),
+                rollback_ec.value()));
+        }
+        std::error_code cleanup_ec;
+#if defined(SBXSTATE_ENABLE_TEST_HOOKS)
+        if (ConsumeTierARestoreTestFault(TierARestoreTestFault::Cleanup)) {
+            cleanup_ec = std::make_error_code(std::errc::permission_denied);
+        } else {
+            fs::remove_all(staging, cleanup_ec);
+        }
+#else
+        fs::remove_all(staging, cleanup_ec);
+#endif
+        const std::string cleanup_note = cleanup_ec
+            ? "; 非公開ステージの削除にも失敗し残存: " + staging.u8string() + "; cleanup=" + cleanup_ec.message()
+            : std::string{};
+        return Result<TierARestoreSummary>::Failure(MakeError(
+            ErrorCode::IoError,
+            "新しいbox/のルート権限適用に失敗したため旧ボックスへロールバックしました: " +
+                security_ec.message() + cleanup_note,
+            security_ec.value()));
     }
 
     TierARestoreSummary summary;

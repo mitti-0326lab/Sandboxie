@@ -85,6 +85,18 @@ jobs:
           # SBXSTATE: Exercise the guarded Tier A transaction only against this disposable test tree.
           $restoreParent = Join-Path $root "restore-parent"
           $boxDir = Join-Path $restoreParent "TestBox"
+          New-Item -ItemType Directory -Force $restoreParent | Out-Null
+          $parentAcl = Get-Acl -LiteralPath $restoreParent
+          $parentOnlySid = [System.Security.Principal.SecurityIdentifier]::new("S-1-5-21-1111111111-2222222222-3333333333-5555")
+          $parentInheritance = [System.Security.AccessControl.InheritanceFlags]([int][System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [int][System.Security.AccessControl.InheritanceFlags]::ObjectInherit)
+          $parentRule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+            $parentOnlySid,
+            [System.Security.AccessControl.FileSystemRights]::ReadPermissions,
+            $parentInheritance,
+            [System.Security.AccessControl.PropagationFlags]::None,
+            [System.Security.AccessControl.AccessControlType]::Allow)
+          [void]$parentAcl.AddAccessRule($parentRule)
+          Set-Acl -LiteralPath $restoreParent -AclObject $parentAcl
           New-Item -ItemType Directory -Force $boxDir | Out-Null
           $aclSections = [System.Security.AccessControl.AccessControlSections]::Access
           $boxAcl = Get-Acl -LiteralPath $boxDir
@@ -98,7 +110,17 @@ jobs:
             [System.Security.AccessControl.AccessControlType]::Allow)
           [void]$boxAcl.AddAccessRule($rootOnlyRule)
           Set-Acl -LiteralPath $boxDir -AclObject $boxAcl
-          $originalDacl = (Get-Acl -LiteralPath $boxDir).GetSecurityDescriptorSddlForm($aclSections)
+          $boxAcl = Get-Acl -LiteralPath $boxDir
+          $originalDacl = $boxAcl.GetSecurityDescriptorSddlForm($aclSections)
+          if (-not $boxAcl.AreAccessRulesProtected) { throw "DACL fixture is not protected: $originalDacl" }
+          $rootOnlyRules = @($boxAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq $rootOnlySid.Value })
+          if ($rootOnlyRules.Count -ne 1 -or $rootOnlyRules[0].IsInherited -or $rootOnlyRules[0].InheritanceFlags -ne [System.Security.AccessControl.InheritanceFlags]::None) {
+            throw "DACL fixture does not contain exactly one explicit, non-inheriting root ACE: $originalDacl"
+          }
+          $parentOnlyRules = @($boxAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq $parentOnlySid.Value })
+          if ($parentOnlyRules.Count -ne 1 -or $parentOnlyRules[0].IsInherited -or $parentOnlyRules[0].InheritanceFlags -ne $parentInheritance) {
+            throw "DACL fixture did not preserve the intended explicit inheritable parent ACE: $originalDacl"
+          }
           $oldMarker = Join-Path $boxDir "old-state.txt"
           [System.IO.File]::WriteAllText($oldMarker, "preserve this old state", [System.Text.UTF8Encoding]::new($false))
           & $exe restore-tier-a $archive $boxDir
@@ -109,7 +131,12 @@ jobs:
           $tierARestored = [System.IO.File]::ReadAllText((Join-Path $boxDir "fixture.txt"))
           if ($tierARestored -ne "windows cli smoke test") { throw "Tier A restore content mismatch" }
           $restoredDacl = (Get-Acl -LiteralPath $boxDir).GetSecurityDescriptorSddlForm($aclSections)
-          if ($restoredDacl -ne $originalDacl) { throw "Tier A restore changed the existing box root DACL" }
+          if ($restoredDacl -ne $originalDacl) { throw "Tier A root DACL mismatch. Original=$originalDacl; restored=$restoredDacl" }
+          $fixtureAcl = Get-Acl -LiteralPath (Join-Path $boxDir "fixture.txt")
+          $fixtureParentRules = @($fixtureAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq $parentOnlySid.Value })
+          if ($fixtureParentRules.Count -ne 1 -or -not $fixtureParentRules[0].IsInherited) { throw "Restored file did not inherit the root's inheritable parent ACE" }
+          $fixtureRootOnlyRules = @($fixtureAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq $rootOnlySid.Value })
+          if ($fixtureRootOnlyRules.Count -ne 0) { throw "Non-inheriting root ACE leaked to a restored child file" }
           if (Test-Path -LiteralPath $oldMarker) { throw "Tier A restore merged instead of replacing old box contents" }
           $backup = Get-ChildItem -LiteralPath $restoreParent -Directory -Filter "TestBox.sbxbak*" | Select-Object -First 1
           if ($null -eq $backup) { throw "Tier A restore did not create its automatic .sbxbak" }

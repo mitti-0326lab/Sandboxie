@@ -100,6 +100,30 @@ bool WriteFileAncestorArchive(const fs::path& output) {
     return static_cast<bool>(file);
 }
 
+bool WriteImplicitDirectoryArchive(const fs::path& output) {
+    const std::string empty_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const std::string target = "{\"executable\":\"\",\"arguments\":[],\"working_directory\":\"\",\"environment\":{}}";
+    const std::string target_digest = "29ff3e5271412b8f8dd789181d19e0dc0e19b02777f44820519e48707d83afff";
+    const std::string x_digest = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
+    const std::string manifest = "{\"format\":\"sbxstate\",\"format_version\":1,\"created_utc\":\"\",\"box_name\":\"\",\"app_name\":\"\",\"sandboxie_version\":\"\",\"boot_id\":\"\",\"os_build\":\"\",\"bitness\":\"\",\"entries\":[{\"path\":\"target.json\",\"type\":\"file\",\"size\":72,\"sha256\":\"" + target_digest + "\"},{\"path\":\"box\",\"type\":\"directory\",\"size\":0,\"sha256\":\"" + empty_digest + "\"},{\"path\":\"box/implicit/deep.txt\",\"type\":\"file\",\"size\":1,\"sha256\":\"" + x_digest + "\"}]}";
+    const std::string manifest_digest = "d5d4101412a0965bc1696052f50009257f81cc1c041fdec8149ca19172d30486";
+    std::vector<std::uint8_t> raw{'S','B','X','S','T','A','T','E'};
+    PutU32(raw, 1);
+    AppendRecord(raw, 1, "manifest.json", manifest, manifest_digest);
+    AppendRecord(raw, 1, "target.json", target, target_digest);
+    AppendRecord(raw, 2, "box", "", empty_digest);
+    AppendRecord(raw, 1, "box/implicit/deep.txt", "x", x_digest);
+    raw.push_back(0);
+    std::vector<std::uint8_t> compressed(ZSTD_compressBound(raw.size()));
+    const std::size_t size = ZSTD_compress(compressed.data(), compressed.size(), raw.data(), raw.size(), 1);
+    if (ZSTD_isError(size)) return false;
+    compressed.resize(size);
+    std::ofstream file(output, std::ios::binary);
+    if (!file) return false;
+    file.write(reinterpret_cast<const char*>(compressed.data()), static_cast<std::streamsize>(compressed.size()));
+    return static_cast<bool>(file);
+}
+
 bool WriteTraversalArchive(const fs::path& output) {
     std::vector<std::uint8_t> raw{'S','B','X','S','T','A','T','E'};
     PutU32(raw, 1);
@@ -162,6 +186,15 @@ bool HasPathWithPrefix(const fs::path& parent, const std::string& prefix) {
         if (it->path().filename().string().rfind(prefix, 0) == 0) return true;
     }
     return static_cast<bool>(ec);
+}
+
+std::size_t CountPathsWithPrefix(const fs::path& parent, const std::string& prefix) {
+    std::error_code ec;
+    std::size_t count = 0;
+    for (fs::directory_iterator it(parent, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().filename().u8string().rfind(prefix, 0) == 0) ++count;
+    }
+    return ec ? 0 : count;
 }
 
 } // namespace
@@ -456,6 +489,80 @@ int main() {
               "Tier A staged root retains the existing POSIX box permissions");
 #endif
     }
+
+    const fs::path implicit_directory_archive = archives / "implicit-directory.sbxstate";
+    Check(WriteImplicitDirectoryArchive(implicit_directory_archive), "create archive that omits an implicit parent-directory entry");
+    auto implicit_directory_verify = sbxstate::VerifyArchive(implicit_directory_archive.u8string());
+    Check(implicit_directory_verify.ok, implicit_directory_verify.ok ? "verify archive with an implicit parent directory" : "verify implicit-directory archive: " + implicit_directory_verify.error.message);
+    auto implicit_directory_restore = sbxstate::RestoreTierAFromArchive(implicit_directory_archive.u8string(), tier_a_box.u8string(), tier_a_options);
+    Check(implicit_directory_restore.ok, implicit_directory_restore.ok ? "restore archive with an implicit parent directory" : "restore implicit-directory archive: " + implicit_directory_restore.error.message);
+    if (implicit_directory_restore.ok) {
+        Check(ReadText(tier_a_box / "implicit" / "deep.txt") == "x", "Tier A materializes implicit parent directories safely");
+    }
+
+    const fs::path replacement_box = tier_a_parent / "SwapBox";
+    fs::create_directories(replacement_box, ec);
+    Check(!ec && WriteText(replacement_box / "old.txt", "old swap state"), "create archive-swap fixture");
+    const fs::path swap_target_archive = archives / "swap-target.sbxstate";
+    fs::copy_file(archive, swap_target_archive, fs::copy_options::overwrite_existing, ec);
+    Check(!ec, "copy archive for verification-to-materialization swap test");
+    sbxstate::SetTierARestoreTestArchiveReplacementForTesting(implicit_directory_archive.u8string());
+    sbxstate::SetTierARestoreTestFaultMaskForTesting(
+        static_cast<std::uint32_t>(sbxstate::TierARestoreTestFault::ReplaceArchiveAfterVerification));
+    auto swapped_archive_restore = sbxstate::RestoreTierAFromArchive(swap_target_archive.u8string(), replacement_box.u8string(), tier_a_options);
+    sbxstate::SetTierARestoreTestFaultMaskForTesting(0);
+    sbxstate::SetTierARestoreTestArchiveReplacementForTesting("");
+    Check(!swapped_archive_restore.ok && swapped_archive_restore.error.code == sbxstate::ErrorCode::IntegrityError &&
+          ReadText(replacement_box / "old.txt") == "old swap state",
+          "archive replacement between verification and materialization is rejected before backup/publication");
+    Check(CountPathsWithPrefix(tier_a_parent, "SwapBox") == 1 &&
+          !HasPathWithPrefix(tier_a_parent, "SwapBox.sbxbak"),
+          "archive swap rejection removes its private staging path and never creates a backup");
+
+    const fs::path injected_parent = root / "restore-failure-injection";
+    const fs::path publish_failure_box = injected_parent / "PublishBox";
+    fs::create_directories(publish_failure_box, ec);
+    Check(!ec && WriteText(publish_failure_box / "old.txt", "old publish state"), "create publish-failure fixture");
+    sbxstate::SetTierARestoreTestFaultMaskForTesting(
+        static_cast<std::uint32_t>(sbxstate::TierARestoreTestFault::Publish));
+    auto publish_failure = sbxstate::RestoreTierAFromArchive(archive.u8string(), publish_failure_box.u8string(), tier_a_options);
+    sbxstate::SetTierARestoreTestFaultMaskForTesting(0);
+    Check(!publish_failure.ok && ReadText(publish_failure_box / "old.txt") == "old publish state",
+          "injected publish failure rolls the old box back to its destination");
+    Check(!HasPathWithPrefix(injected_parent, "PublishBox.sbxbak"), "successful rollback consumes its temporary backup path");
+
+    const fs::path rollback_failure_box = injected_parent / "RollbackBox";
+    fs::create_directories(rollback_failure_box, ec);
+    Check(!ec && WriteText(rollback_failure_box / "old.txt", "old rollback state"), "create rollback-failure fixture");
+    const std::uint32_t publish_and_rollback_faults =
+        static_cast<std::uint32_t>(sbxstate::TierARestoreTestFault::Publish) |
+        static_cast<std::uint32_t>(sbxstate::TierARestoreTestFault::Rollback);
+    sbxstate::SetTierARestoreTestFaultMaskForTesting(publish_and_rollback_faults);
+    auto rollback_failure = sbxstate::RestoreTierAFromArchive(archive.u8string(), rollback_failure_box.u8string(), tier_a_options);
+    sbxstate::SetTierARestoreTestFaultMaskForTesting(0);
+    Check(!rollback_failure.ok && !fs::exists(rollback_failure_box) &&
+          HasPathWithPrefix(injected_parent, "RollbackBox.sbxbak") &&
+          CountPathsWithPrefix(injected_parent, "RollbackBox") >= 2,
+          "injected rollback failure retains both the old backup and private new stage");
+    Check(!rollback_failure.ok && rollback_failure.error.message.find("RollbackBox.sbxbak") != std::string::npos &&
+          rollback_failure.error.message.find("非公開の新ステージも保持") != std::string::npos,
+          "rollback failure reports the retained backup and stage paths");
+
+    const fs::path cleanup_failure_box = injected_parent / "CleanupBox";
+    fs::create_directories(cleanup_failure_box, ec);
+    Check(!ec && WriteText(cleanup_failure_box / "old.txt", "old cleanup state"), "create cleanup-failure fixture");
+    const std::uint32_t security_and_cleanup_faults =
+        static_cast<std::uint32_t>(sbxstate::TierARestoreTestFault::RootSecurity) |
+        static_cast<std::uint32_t>(sbxstate::TierARestoreTestFault::Cleanup);
+    sbxstate::SetTierARestoreTestFaultMaskForTesting(security_and_cleanup_faults);
+    auto cleanup_failure = sbxstate::RestoreTierAFromArchive(archive.u8string(), cleanup_failure_box.u8string(), tier_a_options);
+    sbxstate::SetTierARestoreTestFaultMaskForTesting(0);
+    Check(!cleanup_failure.ok && ReadText(cleanup_failure_box / "old.txt") == "old cleanup state" &&
+          CountPathsWithPrefix(injected_parent, "CleanupBox") >= 2,
+          "injected cleanup failure rolls back and leaves the stage available for recovery");
+    Check(!cleanup_failure.ok && cleanup_failure.error.message.find("非公開ステージの削除にも失敗") != std::string::npos &&
+          cleanup_failure.error.message.find("cleanup=") != std::string::npos,
+          "cleanup failure reports its native error and remaining stage path");
 
     const fs::path tier_a_new_box = tier_a_parent / "NewBox";
     auto missing_box_restore = sbxstate::RestoreTierAFromArchive(archive.u8string(), tier_a_new_box.u8string(), tier_a_options);
