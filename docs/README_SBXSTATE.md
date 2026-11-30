@@ -24,7 +24,7 @@ cmake --build build/sbxstate
 ctest --test-dir build/sbxstate --output-on-failure
 ```
 
-Linux ReleaseビルドとCTest（1/1）は通過済みです。Windows x64/x86のConfigure、ビルド、CTest、CLI pack→verify→extract往復は[GitHub Actions run 46421906251](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46421906251)で成功しました。今回のメモリ取得変更については、CIの結果を確認後にここへ追記します。Windowsランナーでの成功はSandboxie-Plus実機やSandMan統合の動作を示すものではありません。
+Linux ReleaseビルドとCTest（1/1）、合成メモリデータのCLI pack→verify→extract往復は通過済みです。Windows x86/x64のConfigure、Build、CTest（各4/4）、CLI smoke testは[GitHub Actions run 46426082833](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46426082833)で成功しました。両アーキテクチャで、T1子プロセスのメモリマーカー取得・再開・上限超過時の後始末を含むメモリ回帰テストも通過しています。これはCIランナー上の試験であり、Sandboxie-Plus実機やSandMan統合の動作を示すものではありません。
 
 ## CLI
 

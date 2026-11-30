@@ -6,7 +6,7 @@
 - 上流: `sandboxie-plus/Sandboxie` の `master`、HEAD `e68df2f9564c396c749dbaf122b6fb3735a439c1`（2026-11-27）
 - 公式リリースページで確認できる最新リリース表示は v1.19.1 / 5.74.1 だが、ユーザーが実際に使っているSandboxie-Plusの版は未確認。実機版との互換性を保証するものではない。
 - 最初に試した `v5.40.1` タグは2020年のSandboxie Classicコードで、SandManを含まないため破棄し、現行masterを作業基準に変更した。
-- GitHub専用連携CLIはアカウント `mitti-0326lab` として利用。公開フォーク [mitti-0326lab/Sandboxie](https://github.com/mitti-0326lab/Sandboxie) の `custom/sbxstate` にpush済み。Windows x64/x86とCLI往復スモークテスト成功run: [46421906251](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46421906251)。
+- GitHub専用連携CLIはアカウント `mitti-0326lab` として利用。公開フォーク [mitti-0326lab/Sandboxie](https://github.com/mitti-0326lab/Sandboxie) の `custom/sbxstate` にpush済み。Windows x64/x86のBuild・CTest（各4/4）とCLI smoke test成功run: [46426082833](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46426082833)。
 
 ## 実装範囲
 
@@ -21,8 +21,8 @@
 - Step 2の先行作業として、Windows向けASLRスパイクCLI、単一スレッドT1/T2、GUI T3のテスト対象、`/DYNAMICBASE:NO`専用T1を追加。CIでは短い計測スモークを実行し、x86/x64それぞれの成果物にツールとターゲットを含める設定にした。20回の実機測定は未実施で、結果は`docs/SPIKE_RESULT.md`と`docs/USER_TEST_STEP2_SPIKE.md`に記録。
 - 既存アーカイブAPIの回帰テストとして、既存pack出力が拒否され内容が保たれること、破損アーカイブの展開失敗後に出力先と一時ディレクトリが残らないことを追加。
 - 2026-11-30にLinux Releaseビルド、CTest（1/1）、日本語ファイル名を含むpack/verify/extract往復、0700展開先、既存展開先の拒否を確認。manifest版数・上限、target JSON構文、pack/verify合計サイズ一致、走査権限エラー、Windows禁止名・ASCII/非ASCII大小文字衝突、不可能なファイル階層の回帰テストも通過。
-- Windows Actions run [46421906251](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46421906251) でx86/x64双方のConfigure、Build、CTest、CLI成果物収集に成功。加えてWindows上でCLIを実行し、pack→verify→extract後のファイル内容一致まで確認。Windowsパス区切りをアーカイブ形式向けのスラッシュに正規化する修正を含む。
-- 2026-11-30にWindows用の限定的メモリ取得試作を追加。指定した同一ユーザー／同一セッションのプロセスを一時停止し、最大2 GiB・1万領域のコミット済み`MEM_PRIVATE`ページを取得して、`regions.json`と領域バイナリを新規所有者保護ディレクトリへ公開する。アーカイブAPIとCLIは取得データを`.sbxstate`の`memory/`へ格納できる。スレッドCPU文脈、全モジュール、ハンドル、配置照合、復元は含まれず、`restore_ready:false`。子プロセスの取得・再開・上限超過・既存先保護テスト、およびメモリデータのアーカイブ往復・不正JSON／メタデータ欠落／`.sbxbase`拒否テストを追加した。Linux Release/CTestは通過したが、このWindows変更のx86/x64 CIは未確認。
+- Windows Actions run [46426082833](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46426082833) でx86/x64双方のConfigure、Build、CTest（各4/4）、CLI smoke testが成功。新規メモリ取得CTestは両アーキテクチャでT1プロセスの既知メモリマーカー、取得後の正常終了、サイズ上限エラー後の再開・一時保存物除去を確認。これはCIランナー上の検証で、実機やSandboxie-Plusとの統合を確認したものではない。
+- 2026-11-30にWindows用の限定的メモリ取得試作を追加。指定した同一ユーザー／同一セッションのプロセスを一時停止し、最大2 GiB・1万領域のコミット済み`MEM_PRIVATE`ページを取得して、`regions.json`と領域バイナリを新規所有者保護ディレクトリへ公開する。アーカイブAPIとCLIは取得データを`.sbxstate`の`memory/`へ格納できる。スレッドCPU文脈、全モジュール、ハンドル、配置照合、復元は含まれず、`restore_ready:false`。メモリデータのアーカイブ往復・不正JSON／メタデータ欠落／`.sbxbase`拒否テストを追加し、Linux Release/CTestと合成データのCLI smoke testも通過。
 - SandManの既存API・UI・レジストリハイブ経路については `docs/ANALYSIS.md` を参照。
 
 ## 未実装・未検証
