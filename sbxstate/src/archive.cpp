@@ -381,11 +381,7 @@ bool HasReparsePoint(const fs::path& path) {
 }
 
 std::string ToUtf8(const fs::path& path) {
-#if defined(_WIN32) && defined(_MSC_VER)
-    return path.u8string();
-#else
     return path.generic_u8string();
-#endif
 }
 
 std::string FormatManifest(const PackOptions& options, const std::vector<Entry>& entries) {
