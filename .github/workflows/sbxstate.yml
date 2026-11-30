@@ -36,6 +36,26 @@ jobs:
         run: cmake --build build/sbxstate-${{ matrix.arch }} --config Release
       - name: Test
         run: ctest --test-dir build/sbxstate-${{ matrix.arch }} -C Release --output-on-failure
+      - name: CLI smoke test
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "sbxstate-cli-smoke-${{ matrix.arch }}"
+          Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+          $source = Join-Path $root "source"
+          $archive = Join-Path $root "roundtrip.sbxstate"
+          $destination = Join-Path $root "restored"
+          $exe = Join-Path (Get-Location) "build/sbxstate-${{ matrix.arch }}/SbxState.exe"
+          New-Item -ItemType Directory -Force $source | Out-Null
+          [System.IO.File]::WriteAllText((Join-Path $source "fixture.txt"), "windows cli smoke test", [System.Text.UTF8Encoding]::new($false))
+          & $exe pack $source $archive
+          if ($LASTEXITCODE -ne 0) { throw "SbxState pack failed with exit code $LASTEXITCODE" }
+          & $exe verify $archive
+          if ($LASTEXITCODE -ne 0) { throw "SbxState verify failed with exit code $LASTEXITCODE" }
+          & $exe extract $archive $destination
+          if ($LASTEXITCODE -ne 0) { throw "SbxState extract failed with exit code $LASTEXITCODE" }
+          $restoredFile = Join-Path (Join-Path $destination "box") "fixture.txt"
+          $actual = [System.IO.File]::ReadAllText($restoredFile)
+          if ($actual -ne "windows cli smoke test") { throw "SbxState round-trip content mismatch" }
       - name: Collect CLI
         shell: pwsh
         run: |

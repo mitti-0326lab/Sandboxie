@@ -6,7 +6,7 @@
 - 上流: `sandboxie-plus/Sandboxie` の `master`、HEAD `e68df2f9564c396c749dbaf122b6fb3735a439c1`（2026-11-27）
 - 公式リリースページで確認できる最新リリース表示は v1.19.1 / 5.74.1 だが、ユーザーが実際に使っているSandboxie-Plusの版は未確認。実機版との互換性を保証するものではない。
 - 最初に試した `v5.40.1` タグは2020年のSandboxie Classicコードで、SandManを含まないため破棄し、現行masterを作業基準に変更した。
-- GitHub専用連携CLIはアカウント `mitti-0326lab` として利用可能。既存フォークがないことを確認し、2026-11-30に公開フォーク [mitti-0326lab/Sandboxie](https://github.com/mitti-0326lab/Sandboxie) を作成。作業ブランチのpushとActions実行はこれから。
+- GitHub専用連携CLIはアカウント `mitti-0326lab` として利用。公開フォーク [mitti-0326lab/Sandboxie](https://github.com/mitti-0326lab/Sandboxie) の `custom/sbxstate` にpush済み。Windows x64/x86 Actions成功run: [46417038822](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46417038822)。
 
 ## 実装範囲
 
@@ -19,6 +19,7 @@
 - `target.json`はpack時・verify/extract時の双方でUTF-8のJSONオブジェクトとして構文検証。pack/verifyの合計非圧縮サイズ制限にはmanifestとtargetも含める。POSIX上でもUnicode対応ロケールでWindows互換の大小文字衝突を照合し、必要なロケールがない場合は非ASCIIパスをfail-closedで拒否する。
 - Windows x64/x86用のActionsワークフローと、LinuxローカルのCTestを追加。
 - 2026-11-30にLinux Releaseビルド、CTest（1/1）、日本語ファイル名を含むpack/verify/extract往復、0700展開先、既存展開先の拒否を確認。manifest版数・上限、target JSON構文、pack/verify合計サイズ一致、走査権限エラー、Windows禁止名・ASCII/非ASCII大小文字衝突、不可能なファイル階層の回帰テストも通過。
+- Windows Actions run [46417038822](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46417038822) でx86/x64双方のConfigure、Build、CTest、CLI成果物収集が成功。Windowsパス区切りをアーカイブ形式向けのスラッシュに正規化する修正を含む。
 - SandManの既存API・UI・レジストリハイブ経路については `docs/ANALYSIS.md` を参照。
 
 ## 未実装・未検証
@@ -26,7 +27,7 @@
 - SandManの右クリックメニュー、ターゲット選択、プロセス追跡、名前付きパイプAgent、box内起動、進捗ダイアログとの接続は未実装。
 - CLIは任意ディレクトリをアーカイブして検証・展開するだけで、Sandboxieサービスに対してプロセス終了を命じたり、RegHiveのアンロードを待ったり、実際のFileRootPathへ差し戻したりはしない。実ボックスに対するFreeze/Restore操作として扱ってはならない。
 - `.sbxbase` 形式のアーカイブ作成はできるが、ベースラインの世代管理・直前バックアップ・危険操作確認・Reset/Registry Onlyは未実装。
-- Windows実機ビルド、Win32/WoW64実行、Sandboxie内の権限・ファイルロック・Hiveアンロード、およびGitHub Actionsの成功は未確認。Actionsワークフローはフォークへのpush後にx64/x86を確認する。
+- GitHub-hosted Windows x64/x86でのビルドと単体テストは成功済み。ただし、Windows実機での手動実行、Win32/WoW64、Sandboxie内の権限・ファイルロック・Hiveアンロード、既存SandManとのエンドツーエンド動作は未確認。CI成功は実ボックスFreeze/Restoreの検証を意味しない。
 - ACL、NTFS代替データストリーム、ハードリンク、タイムスタンプ、ファイル属性、レジストリhiveの論理的一貫性は今回のアーカイブAPIでは保証しない。packはファイルシステムsnapshotではないため、入力は停止・アンロード済みで、処理中も他プロセスが変更しないテストコピーに限ること。
 - メモリ／スレッド／ハンドルの凍結・復元は未実装。G1〜G4は未実施。製品に対するメモリ復元は有効化せず、Tier Aとは別のExperimental研究課題として扱う。
 

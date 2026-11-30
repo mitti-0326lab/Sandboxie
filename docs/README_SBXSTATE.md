@@ -24,7 +24,7 @@ cmake --build build/sbxstate
 ctest --test-dir build/sbxstate --output-on-failure
 ```
 
-Linux ReleaseビルドとCTest（1/1）は通過済みです。Windows x64/x86のビルドとテストは`.github/workflows/sbxstate.yml`に定義していますが、GitHub Actionsはフォークへのpush後に確認します。
+Linux ReleaseビルドとCTest（1/1）は通過済みです。Windows x64/x86のConfigure、ビルド、CTest、CLI成果物収集も[GitHub Actions run 46417038822](https://github.com/mitti-0326lab/Sandboxie/actions/runs/46417038822)で成功しました。これはWindowsランナー上でのアーカイブ基盤のビルド・単体テスト結果であり、Sandboxie-Plus実機やSandManとの統合動作を確認したものではありません。
 
 ## CLI
 
