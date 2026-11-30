@@ -123,6 +123,17 @@ int wmain(int argc, wchar_t** argv) {
                       "metadata forbids restore use");
                 Check(metadata.find("\"thread_contexts_saved\":false") != std::string::npos,
                       "metadata records missing thread contexts");
+                Check(metadata.find("\"capture_policy\":\"capture_committed_private_bytes\"") != std::string::npos,
+                      "metadata marks committed private regions for byte capture");
+                Check(metadata.find("\"type\":\"MEM_IMAGE\"") != std::string::npos &&
+                          metadata.find("\"capture_policy\":\"record_image_layout_only\"") != std::string::npos,
+                      "metadata records image regions without claiming their bytes were captured");
+                Check(metadata.find("\"state\":\"MEM_RESERVE\"") != std::string::npos &&
+                          metadata.find("\"capture_policy\":\"record_private_reservation_only\"") != std::string::npos,
+                      "metadata records the reserved private test region without bytes");
+                Check(metadata.find("\"type\":\"MEM_MAPPED\"") != std::string::npos &&
+                          metadata.find("\"capture_policy\":\"record_mapped_layout_only\"") != std::string::npos,
+                      "metadata records mapped regions without claiming their bytes were captured");
                 SYSTEM_INFO page_info{};
                 GetSystemInfo(&page_info);
                 const std::string unreadable_page_range =

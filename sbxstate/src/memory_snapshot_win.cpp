@@ -73,13 +73,39 @@ struct RegionRecord {
     ULONG_PTR base{0};
     ULONG_PTR allocation_base{0};
     std::uint64_t size{0};
+    DWORD state{0};
+    DWORD type{0};
     DWORD protect{0};
+    DWORD allocation_protect{0};
+    std::string capture_policy;
     std::uint64_t saved_bytes{0};
     std::uint64_t skipped_bytes{0};
     std::uint64_t excluded_bytes{0};
     std::string file;
     std::vector<ByteRange> unreadable_ranges;
 };
+
+const char* MemoryStateName(DWORD state) {
+    if (state == MEM_COMMIT) return "MEM_COMMIT";
+    if (state == MEM_RESERVE) return "MEM_RESERVE";
+    if (state == MEM_FREE) return "MEM_FREE";
+    return "MEM_UNKNOWN";
+}
+
+const char* MemoryTypeName(DWORD type) {
+    if (type == MEM_PRIVATE) return "MEM_PRIVATE";
+    if (type == MEM_IMAGE) return "MEM_IMAGE";
+    if (type == MEM_MAPPED) return "MEM_MAPPED";
+    return "MEM_UNKNOWN";
+}
+
+const char* CapturePolicyName(DWORD state, DWORD type) {
+    if (state == MEM_COMMIT && type == MEM_PRIVATE) return "capture_committed_private_bytes";
+    if (state == MEM_RESERVE && type == MEM_PRIVATE) return "record_private_reservation_only";
+    if (type == MEM_IMAGE) return "record_image_layout_only";
+    if (type == MEM_MAPPED) return "record_mapped_layout_only";
+    return "record_metadata_only";
+}
 
 ErrorInfo MakeError(ErrorCode code, const std::string& message, std::int64_t native = 0) {
     return ErrorInfo{code, native, message};
@@ -342,13 +368,14 @@ std::string BuildMetadata(const MemorySnapshotSummary& summary,
         << "  \"captured_utc\":\"" << UtcNow() << "\",\n"
         << "  \"process_id\":" << summary.process_id << ",\n"
         << "  \"architecture\":\"" << summary.architecture << "\",\n"
-        << "  \"capture_scope\":\"MEM_PRIVATE committed pages only\",\n"
+        << "  \"capture_scope\":\"committed MEM_PRIVATE bytes; metadata-only classification for MEM_PRIVATE reserve, MEM_IMAGE, and MEM_MAPPED\",\n"
         << "  \"capture_complete\":" << (summary.capture_complete ? "true" : "false") << ",\n"
         << "  \"restore_ready\":false,\n"
         << "  \"thread_contexts_saved\":false,\n"
         << "  \"handles_saved\":false,\n"
         << "  \"modules_saved\":false,\n"
         << "  \"summary\":{\"regions_scanned\":" << summary.regions_scanned
+        << ",\"regions_recorded\":" << regions.size()
         << ",\"private_regions\":" << summary.private_regions
         << ",\"private_committed_bytes\":" << summary.private_committed_bytes
         << ",\"bytes_saved\":" << summary.bytes_saved
@@ -374,8 +401,12 @@ std::string BuildMetadata(const MemorySnapshotSummary& summary,
         const auto& region = regions[i];
         out << "{\"base\":\"" << HexAddress(region.base)
             << "\",\"allocation_base\":\"" << HexAddress(region.allocation_base)
-            << "\",\"size\":" << region.size << ",\"type\":\"MEM_PRIVATE\",\"protect\":"
-            << region.protect << ",\"file\":\"" << region.file
+            << "\",\"size\":" << region.size << ",\"type\":\"" << MemoryTypeName(region.type)
+            << "\",\"state\":\"" << MemoryStateName(region.state)
+            << "\",\"protect\":" << region.protect
+            << ",\"allocation_protect\":" << region.allocation_protect
+            << ",\"capture_policy\":\"" << region.capture_policy
+            << "\",\"file\":\"" << region.file
             << "\",\"saved_bytes\":" << region.saved_bytes
             << ",\"skipped_bytes\":" << region.skipped_bytes
             << ",\"excluded_bytes\":" << region.excluded_bytes
@@ -512,84 +543,99 @@ Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
             return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::InvalidArchive, "Windowsが不正なメモリ領域サイズを返しました" + resume_error));
         }
         const ULONG_PTR next = base + info.RegionSize;
-        if (info.State == MEM_COMMIT && info.Type == MEM_PRIVATE) {
-            if (regions.size() >= options.max_regions || info.RegionSize > options.max_committed_private_bytes ||
-                summary.private_committed_bytes > options.max_committed_private_bytes - info.RegionSize) {
+        const bool supported_type = info.Type == MEM_PRIVATE || info.Type == MEM_IMAGE || info.Type == MEM_MAPPED;
+        if (info.State != MEM_FREE && supported_type) {
+            const bool capture_private = info.State == MEM_COMMIT && info.Type == MEM_PRIVATE;
+            if (regions.size() >= options.max_regions) {
                 const std::string resume_error = resume_with_error();
                 fs::remove_all(staging, ec);
-                return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::LimitExceeded, "コミット済みMEM_PRIVATEが設定上限を超えました。保存は破棄しました" + resume_error));
+                return Result<MemorySnapshotSummary>::Failure(MakeError(
+                    ErrorCode::LimitExceeded, "記録するメモリ領域数が設定上限を超えました。保存は破棄しました" + resume_error));
+            }
+            if (capture_private && (info.RegionSize > options.max_committed_private_bytes ||
+                summary.private_committed_bytes > options.max_committed_private_bytes - info.RegionSize)) {
+                const std::string resume_error = resume_with_error();
+                fs::remove_all(staging, ec);
+                return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::LimitExceeded,
+                    "コミット済みMEM_PRIVATEが設定上限を超えました。保存は破棄しました" + resume_error));
             }
             RegionRecord record{};
             record.base = base;
             record.allocation_base = reinterpret_cast<ULONG_PTR>(info.AllocationBase);
             record.size = static_cast<std::uint64_t>(info.RegionSize);
+            record.state = info.State;
+            record.type = info.Type;
             record.protect = info.Protect;
-            std::ostringstream filename;
-            filename << "regions/region-" << std::setfill('0') << std::setw(6) << regions.size() << ".bin";
-            record.file = filename.str();
-            std::ofstream data(staging / fs::u8path(record.file), std::ios::binary | std::ios::trunc);
-            if (!data) {
-                const std::string resume_error = resume_with_error();
-                fs::remove_all(staging, ec);
-                return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError, "メモリ領域ファイルを作成できません" + resume_error));
-            }
-            std::uint64_t offset = 0;
-            const DWORD base_protect = info.Protect & 0xffU;
-            const bool inaccessible = (info.Protect & PAGE_GUARD) != 0 || base_protect == PAGE_NOACCESS;
-            while (offset < record.size) {
-                const DWORD amount = static_cast<DWORD>(std::min<std::uint64_t>(system.dwPageSize, record.size - offset));
-                const ULONG_PTR page_address = base + static_cast<ULONG_PTR>(offset);
-                bool excluded_page = IsExcludedPage(page_address, excluded);
-                std::size_t readable = 0;
-                std::fill(page.begin(), page.end(), 0);
-                if (excluded_page) {
-                    record.excluded_bytes += amount;
-                    summary.system_bytes_excluded += amount;
-                } else if (inaccessible) {
-                    record.skipped_bytes += amount;
-                    summary.bytes_skipped += amount;
-                    AddUnreadableRange(record, offset, amount);
-                } else {
-                    SIZE_T read = 0;
-                    const BOOL ok = ReadProcessMemory(process, reinterpret_cast<LPCVOID>(page_address),
-                                                      page.data(), amount, &read);
-                    readable = static_cast<std::size_t>(std::min<SIZE_T>(read, amount));
-                    if (!ok || readable != amount) {
-                        record.skipped_bytes += amount - readable;
-                        summary.bytes_skipped += amount - readable;
-                        AddUnreadableRange(record, offset + readable, amount - readable);
-                        if (readable == 0) SetLastError(ERROR_SUCCESS);
-                    }
-                    record.saved_bytes += readable;
-                    summary.bytes_saved += readable;
-                    if (readable < amount) std::fill(page.begin() + static_cast<std::ptrdiff_t>(readable),
-                                                     page.begin() + amount, 0);
+            record.allocation_protect = info.AllocationProtect;
+            record.capture_policy = CapturePolicyName(info.State, info.Type);
+            if (capture_private) {
+                std::ostringstream filename;
+                filename << "regions/region-" << std::setfill('0') << std::setw(6) << summary.private_regions << ".bin";
+                record.file = filename.str();
+                std::ofstream data(staging / fs::u8path(record.file), std::ios::binary | std::ios::trunc);
+                if (!data) {
+                    const std::string resume_error = resume_with_error();
+                    fs::remove_all(staging, ec);
+                    return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError, "メモリ領域ファイルを作成できません" + resume_error));
                 }
-                data.write(reinterpret_cast<const char*>(page.data()), static_cast<std::streamsize>(amount));
+                std::uint64_t offset = 0;
+                const DWORD base_protect = info.Protect & 0xffU;
+                const bool inaccessible = (info.Protect & PAGE_GUARD) != 0 || base_protect == PAGE_NOACCESS;
+                while (offset < record.size) {
+                    const DWORD amount = static_cast<DWORD>(std::min<std::uint64_t>(system.dwPageSize, record.size - offset));
+                    const ULONG_PTR page_address = base + static_cast<ULONG_PTR>(offset);
+                    const bool excluded_page = IsExcludedPage(page_address, excluded);
+                    std::size_t readable = 0;
+                    std::fill(page.begin(), page.end(), 0);
+                    if (excluded_page) {
+                        record.excluded_bytes += amount;
+                        summary.system_bytes_excluded += amount;
+                    } else if (inaccessible) {
+                        record.skipped_bytes += amount;
+                        summary.bytes_skipped += amount;
+                        AddUnreadableRange(record, offset, amount);
+                    } else {
+                        SIZE_T read = 0;
+                        const BOOL ok = ReadProcessMemory(process, reinterpret_cast<LPCVOID>(page_address),
+                                                          page.data(), amount, &read);
+                        readable = static_cast<std::size_t>(std::min<SIZE_T>(read, amount));
+                        if (!ok || readable != amount) {
+                            record.skipped_bytes += amount - readable;
+                            summary.bytes_skipped += amount - readable;
+                            AddUnreadableRange(record, offset + readable, amount - readable);
+                            if (readable == 0) SetLastError(ERROR_SUCCESS);
+                        }
+                        record.saved_bytes += readable;
+                        summary.bytes_saved += readable;
+                        if (readable < amount) std::fill(page.begin() + static_cast<std::ptrdiff_t>(readable),
+                                                         page.begin() + amount, 0);
+                    }
+                    data.write(reinterpret_cast<const char*>(page.data()), static_cast<std::streamsize>(amount));
+                    if (!data) {
+                        data.close();
+                        const std::string resume_error = resume_with_error();
+                        fs::remove_all(staging, ec);
+                        return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError, "取得したメモリページを書き込めません" + resume_error));
+                    }
+                    offset += amount;
+                }
+                data.flush();
                 if (!data) {
                     data.close();
                     const std::string resume_error = resume_with_error();
                     fs::remove_all(staging, ec);
-                    return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError, "取得したメモリページを書き込めません" + resume_error));
+                    return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError, "メモリ領域ファイルをflushできません" + resume_error));
                 }
-                offset += amount;
-            }
-            data.flush();
-            if (!data) {
                 data.close();
-                const std::string resume_error = resume_with_error();
-                fs::remove_all(staging, ec);
-                return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError, "メモリ領域ファイルをflushできません" + resume_error));
-            }
-            data.close();
-            if (!data) {
-                const std::string resume_error = resume_with_error();
-                fs::remove_all(staging, ec);
-                return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError, "メモリ領域ファイルをcloseできません" + resume_error));
+                if (!data) {
+                    const std::string resume_error = resume_with_error();
+                    fs::remove_all(staging, ec);
+                    return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError, "メモリ領域ファイルをcloseできません" + resume_error));
+                }
+                ++summary.private_regions;
+                summary.private_committed_bytes += info.RegionSize;
             }
             regions.push_back(std::move(record));
-            ++summary.private_regions;
-            summary.private_committed_bytes += info.RegionSize;
         }
         if (next <= address || next > maximum) break;
         address = next;

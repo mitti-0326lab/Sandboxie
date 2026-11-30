@@ -16,6 +16,7 @@ namespace sbxstate {
 struct MemorySnapshotOptions {
     // Fail closed rather than silently producing an unexpectedly large dump.
     std::uint64_t max_committed_private_bytes{2ULL * 1024 * 1024 * 1024};
+    // Bounds all recorded regions, including metadata-only image/mapped/reserved regions.
     std::uint32_t max_regions{10000};
     // Bound VirtualQueryEx work even when most address-space regions are not saved.
     std::uint64_t max_regions_scanned{1000000};
