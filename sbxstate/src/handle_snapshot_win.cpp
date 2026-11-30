@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <process.h>
 #include <sstream>
@@ -34,6 +35,9 @@ constexpr std::size_t kInitialObjectBufferBytes = 4096U;
 constexpr std::size_t kMaximumObjectBufferBytes = 64U * 1024U;
 constexpr std::uint32_t kMaximumConfiguredHandles = 65536;
 constexpr DWORD kCancellationGraceMs = 100;
+
+std::mutex g_handle_capture_mutex;
+bool g_unresponsive_query_worker_seen = false;
 
 struct SystemHandleEntryCompat {
     PVOID object{};
@@ -236,6 +240,15 @@ Result<HandleSnapshot> CaptureProcessHandles(HANDLE process, DWORD process_id,
         return Result<HandleSnapshot>::Failure(MakeError(
             ErrorCode::InvalidArgument, "ハンドル取得に必要な引数または上限が不正です"));
     }
+    std::unique_lock<std::mutex> capture_lock(g_handle_capture_mutex, std::try_to_lock);
+    if (!capture_lock.owns_lock()) {
+        return Result<HandleSnapshot>::Failure(MakeError(
+            ErrorCode::IoError, "別のハンドル取得が進行中のため、同時取得を拒否しました"));
+    }
+    if (g_unresponsive_query_worker_seen) {
+        return Result<HandleSnapshot>::Failure(MakeError(
+            ErrorCode::IoError, "停止しない照会ワーカーが以前検出されたため、このプロセスでは以後のハンドル取得を無効化しました"));
+    }
     const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     const auto query_system = reinterpret_cast<NtQuerySystemInformationFn>(
         ntdll == nullptr ? nullptr : GetProcAddress(ntdll, "NtQuerySystemInformation"));
@@ -248,11 +261,16 @@ Result<HandleSnapshot> CaptureProcessHandles(HANDLE process, DWORD process_id,
             ErrorCode::IoError, "必要なNT handle query APIを解決できません", GetLastError()));
     }
 
+    const ULONGLONG started = GetTickCount64();
     std::vector<std::uint8_t> system_buffer(kInitialSystemBufferBytes);
     ULONG returned = 0;
     LONG status = 0;
     bool queried = false;
     for (unsigned attempt = 0; attempt < 16; ++attempt) {
+        if (GetTickCount64() - started >= total_timeout_ms) {
+            return Result<HandleSnapshot>::Failure(MakeError(
+                ErrorCode::LimitExceeded, "システムハンドル表の取得が全体タイムアウトを超えました"));
+        }
         if (system_buffer.size() > std::numeric_limits<ULONG>::max()) {
             return Result<HandleSnapshot>::Failure(MakeError(
                 ErrorCode::LimitExceeded, "システムハンドル表のバッファーが大きすぎます"));
@@ -260,6 +278,10 @@ Result<HandleSnapshot> CaptureProcessHandles(HANDLE process, DWORD process_id,
         returned = 0;
         status = query_system(kSystemExtendedHandleInformation, system_buffer.data(),
             static_cast<ULONG>(system_buffer.size()), &returned);
+        if (GetTickCount64() - started >= total_timeout_ms) {
+            return Result<HandleSnapshot>::Failure(MakeError(
+                ErrorCode::LimitExceeded, "システムハンドル表の取得が全体タイムアウトを超えました"));
+        }
         if (status >= 0) {
             queried = true;
             break;
@@ -297,19 +319,17 @@ Result<HandleSnapshot> CaptureProcessHandles(HANDLE process, DWORD process_id,
 
     HandleSnapshot snapshot;
     snapshot.handles.reserve(std::min<std::size_t>(max_handles, 256U));
-    const ULONGLONG started = GetTickCount64();
     for (ULONG_PTR i = 0; i < information->number_of_handles; ++i) {
+        if (GetTickCount64() - started >= total_timeout_ms) {
+            return Result<HandleSnapshot>::Failure(MakeError(
+                ErrorCode::LimitExceeded, "システムハンドル表の走査が全体タイムアウトを超えました"));
+        }
         const SystemHandleEntryCompat& entry = information->handles[i];
         if (entry.process_id != static_cast<ULONG_PTR>(process_id)) continue;
         if (snapshot.handles.size() >= max_handles) {
             return Result<HandleSnapshot>::Failure(MakeError(
                 ErrorCode::LimitExceeded, "対象プロセスのハンドル数が設定上限を超えました"));
         }
-        if (GetTickCount64() - started > total_timeout_ms) {
-            return Result<HandleSnapshot>::Failure(MakeError(
-                ErrorCode::LimitExceeded, "ハンドル情報の取得が全体タイムアウトを超えました"));
-        }
-
         HandleRecord record{};
         record.handle_value = static_cast<std::uint64_t>(entry.handle_value);
         record.object_type_index = entry.object_type_index;
@@ -322,6 +342,11 @@ Result<HandleSnapshot> CaptureProcessHandles(HANDLE process, DWORD process_id,
             snapshot.metadata_complete = false;
             snapshot.handles.push_back(std::move(record));
             continue;
+        }
+        if (GetTickCount64() - started >= total_timeout_ms) {
+            CloseHandle(duplicate);
+            return Result<HandleSnapshot>::Failure(MakeError(
+                ErrorCode::LimitExceeded, "ハンドル複製が全体タイムアウトを超えました"));
         }
         record.duplicated = true;
         auto state = std::make_shared<ObjectQueryState>();
@@ -344,15 +369,32 @@ Result<HandleSnapshot> CaptureProcessHandles(HANDLE process, DWORD process_id,
                 ErrorCode::IoError, "ハンドル照会ワーカーを作成できません", error));
         }
         HANDLE worker = reinterpret_cast<HANDLE>(worker_value);
-        const DWORD wait = WaitForSingleObject(worker, per_handle_timeout_ms);
+        const ULONGLONG elapsed_before_wait = GetTickCount64() - started;
+        const ULONGLONG remaining_before_wait = elapsed_before_wait >= total_timeout_ms
+            ? 0 : static_cast<ULONGLONG>(total_timeout_ms) - elapsed_before_wait;
+        const DWORD wait_limit = static_cast<DWORD>(std::min<ULONGLONG>(
+            per_handle_timeout_ms, remaining_before_wait));
+        const DWORD wait = wait_limit == 0 ? WAIT_TIMEOUT : WaitForSingleObject(worker, wait_limit);
         if (wait == WAIT_TIMEOUT) {
             (void)CancelSynchronousIo(worker);
-            const DWORD cancellation_wait = WaitForSingleObject(worker, kCancellationGraceMs);
+            const ULONGLONG elapsed_before_cancel_wait = GetTickCount64() - started;
+            const ULONGLONG remaining_before_cancel_wait = elapsed_before_cancel_wait >= total_timeout_ms
+                ? 0 : static_cast<ULONGLONG>(total_timeout_ms) - elapsed_before_cancel_wait;
+            const DWORD cancellation_wait_limit = static_cast<DWORD>(std::min<ULONGLONG>(
+                kCancellationGraceMs, remaining_before_cancel_wait));
+            const DWORD cancellation_wait = cancellation_wait_limit == 0
+                ? WAIT_TIMEOUT : WaitForSingleObject(worker, cancellation_wait_limit);
             if (cancellation_wait != WAIT_OBJECT_0) {
+                g_unresponsive_query_worker_seen = true;
                 CloseHandle(worker);
                 return Result<HandleSnapshot>::Failure(MakeError(
-                    ErrorCode::IoError, "NtQueryObjectがタイムアウトし、ワーカーが停止しません。安全のため取得を中止しました",
+                    ErrorCode::IoError, "NT照会がタイムアウトし、ワーカーが停止しません。安全のため取得を中止し、このプロセスの以後のハンドル取得も無効化しました",
                     WAIT_TIMEOUT));
+            }
+            if (GetTickCount64() - started >= total_timeout_ms) {
+                CloseHandle(worker);
+                return Result<HandleSnapshot>::Failure(MakeError(
+                    ErrorCode::LimitExceeded, "ハンドル照会が全体タイムアウトを超えました"));
             }
             state->record.query_timed_out = true;
             state->record.type_query_succeeded = false;
@@ -360,17 +402,26 @@ Result<HandleSnapshot> CaptureProcessHandles(HANDLE process, DWORD process_id,
             snapshot.metadata_complete = false;
         } else if (wait != WAIT_OBJECT_0) {
             const DWORD error = GetLastError();
+            g_unresponsive_query_worker_seen = true;
             CloseHandle(worker);
             return Result<HandleSnapshot>::Failure(MakeError(
-                ErrorCode::IoError, "ハンドル照会ワーカーの待機に失敗しました", error));
+                ErrorCode::IoError, "ハンドル照会ワーカーの待機に失敗しました。安全のためこのプロセスの以後のハンドル取得を無効化しました", error));
         }
         CloseHandle(worker);
+        if (GetTickCount64() - started >= total_timeout_ms) {
+            return Result<HandleSnapshot>::Failure(MakeError(
+                ErrorCode::LimitExceeded, "ハンドル照会が全体タイムアウトを超えました"));
+        }
         record = std::move(state->record);
         if (!record.type_query_succeeded || !record.name_query_succeeded ||
             (record.file_position_attempted && !record.file_position_available)) {
             snapshot.metadata_complete = false;
         }
         snapshot.handles.push_back(std::move(record));
+    }
+    if (GetTickCount64() - started >= total_timeout_ms) {
+        return Result<HandleSnapshot>::Failure(MakeError(
+            ErrorCode::LimitExceeded, "ハンドル情報の取得が全体タイムアウトを超えました"));
     }
     return Result<HandleSnapshot>::Success(std::move(snapshot));
 }

@@ -44,8 +44,10 @@ struct HandleSnapshot {
 };
 
 // Requires PROCESS_DUP_HANDLE on process. Object type/name/file-position queries run
-// on a bounded worker thread; a timed-out query aborts the snapshot rather than
-// leaving an unbounded number of stuck workers behind.
+// on a bounded worker thread. The table scan and waits share a total time budget;
+// synchronous NT system-table queries are checked when they return but cannot be
+// forcibly interrupted. If a worker remains stuck after its cancellation grace,
+// this process disables later handle captures to prevent accumulating stuck workers.
 Result<HandleSnapshot> CaptureProcessHandles(HANDLE process, DWORD process_id,
                                              std::uint32_t max_handles,
                                              std::uint32_t per_handle_timeout_ms,

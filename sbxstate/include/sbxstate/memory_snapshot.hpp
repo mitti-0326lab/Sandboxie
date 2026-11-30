@@ -28,7 +28,8 @@ struct MemorySnapshotOptions {
     std::uint32_t max_handles{4096};
     // Run each object metadata query on a worker with a per-handle timeout.
     std::uint32_t handle_query_timeout_ms{1000};
-    // Bound total handle enumeration and object metadata-query time.
+    // Budget elapsed time for system-table retrieval/scan and object metadata queries.
+    // Synchronous Windows NT calls are checked on return and cannot be preempted.
     std::uint32_t handle_capture_timeout_ms{30000};
 };
 
