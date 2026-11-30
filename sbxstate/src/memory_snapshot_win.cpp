@@ -1,4 +1,5 @@
 #include "sbxstate/memory_snapshot.hpp"
+#include "handle_snapshot_win.hpp"
 
 #ifdef _WIN32
 
@@ -688,11 +689,13 @@ std::string BuildMetadata(const MemorySnapshotSummary& summary,
         << "  \"capture_complete\":" << (summary.capture_complete ? "true" : "false") << ",\n"
         << "  \"restore_ready\":false,\n"
         << "  \"thread_contexts_saved\":" << (summary.thread_contexts_saved ? "true" : "false") << ",\n"
-        << "  \"handles_saved\":false,\n"
+        << "  \"handles_saved\":" << (summary.handles_saved ? "true" : "false") << ",\n"
+        << "  \"handles_metadata_complete\":" << (summary.handles_metadata_complete ? "true" : "false") << ",\n"
         << "  \"modules_saved\":" << (summary.modules_saved ? "true" : "false") << ",\n"
         << "  \"summary\":{\"regions_scanned\":" << summary.regions_scanned
         << ",\"thread_count\":" << summary.thread_count
         << ",\"module_count\":" << summary.module_count
+        << ",\"handle_count\":" << summary.handle_count
         << ",\"regions_recorded\":" << regions.size()
         << ",\"payload_regions\":" << summary.payload_regions
         << ",\"private_regions\":" << summary.private_regions
@@ -855,7 +858,9 @@ Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
         return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::InvalidArgument, "processと新規保存先を指定してください"));
     }
     if (options.max_captured_bytes == 0 || options.max_regions == 0 ||
-        options.max_regions_scanned == 0 || options.max_threads == 0 || options.max_modules == 0) {
+        options.max_regions_scanned == 0 || options.max_threads == 0 || options.max_modules == 0 ||
+        options.max_handles == 0 || options.handle_query_timeout_ms == 0 ||
+        options.handle_capture_timeout_ms == 0) {
         return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::InvalidArgument, "メモリ取得上限が不正です"));
     }
     const DWORD process_id = GetProcessId(process);
@@ -911,8 +916,17 @@ Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
         image_error.message += resume_with_error();
         return Result<MemorySnapshotSummary>::Failure(std::move(image_error));
     }
+    auto handles_result = detail::CaptureProcessHandles(process, process_id, options.max_handles,
+        options.handle_query_timeout_ms, options.handle_capture_timeout_ms);
+    if (!handles_result.ok) {
+        handles_result.error.message += resume_with_error();
+        return Result<MemorySnapshotSummary>::Failure(std::move(handles_result.error));
+    }
+    detail::HandleSnapshot handle_snapshot = std::move(handles_result.value);
     summary.thread_count = threads.size();
     summary.module_count = image_layouts.size();
+    summary.handle_count = handle_snapshot.handles.size();
+    summary.handles_metadata_complete = handle_snapshot.metadata_complete;
 
     const fs::path destination = fs::u8path(destination_directory);
     std::error_code ec;
@@ -1164,6 +1178,17 @@ Result<MemorySnapshotSummary> CaptureProcessMemorySnapshot(
             "modules.jsonを書き込めません", output_error));
     }
     summary.modules_saved = true;
+
+    const std::string handles_metadata = detail::SerializeHandleSnapshotJson(
+        process_id, options.handle_query_timeout_ms, handle_snapshot);
+    output_error = ERROR_SUCCESS;
+    if (!WriteStagedFile(staging / L"handles.json", handles_metadata.data(),
+                         handles_metadata.size(), output_error)) {
+        fs::remove_all(staging, ec);
+        return Result<MemorySnapshotSummary>::Failure(MakeError(ErrorCode::IoError,
+            "handles.jsonを書き込めません", output_error));
+    }
+    summary.handles_saved = true;
 
     const std::string metadata = BuildMetadata(summary, excluded, threads, regions);
     std::ofstream metadata_file(staging / L"regions.json", std::ios::binary | std::ios::trunc);

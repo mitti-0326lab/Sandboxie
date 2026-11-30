@@ -179,10 +179,10 @@ int CaptureMemory(const std::vector<std::string>& args) {
         return 2;
     }
     constexpr DWORD access = PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION |
-                             PROCESS_VM_READ | PROCESS_SUSPEND_RESUME;
+                             PROCESS_VM_READ | PROCESS_SUSPEND_RESUME | PROCESS_DUP_HANDLE;
     HANDLE process = OpenProcess(access, FALSE, process_id);
     if (process == nullptr) {
-        std::cerr << "Cannot open process with required read/suspend rights (Win32=" << GetLastError() << ").\n";
+        std::cerr << "Cannot open process with required query/read/suspend/duplicate-handle rights (Win32=" << GetLastError() << ").\n";
         return 1;
     }
     if (!IsSameUserAndSession(process)) {
@@ -201,6 +201,8 @@ int CaptureMemory(const std::vector<std::string>& args) {
               << ", mapped-regions=" << result.value.mapped_regions
               << ", bytes=" << result.value.bytes_saved
               << ", skipped=" << result.value.bytes_skipped
+              << ", handles=" << result.value.handle_count
+              << ", handle-metadata-complete=" << (result.value.handles_metadata_complete ? "yes" : "no")
               << ", complete=" << (result.value.capture_complete ? "yes" : "no")
               << ", restore-ready=no)\n";
     Log("memory capture completed pid=" + std::to_string(process_id) +
@@ -208,10 +210,18 @@ int CaptureMemory(const std::vector<std::string>& args) {
         " private-regions=" + std::to_string(result.value.private_regions) +
         " writable-image-regions=" + std::to_string(result.value.writable_image_regions) +
         " mapped-regions=" + std::to_string(result.value.mapped_regions) +
+        " handles=" + std::to_string(result.value.handle_count) +
+        " handle-metadata-complete=" + (result.value.handles_metadata_complete ? "true" : "false") +
         " complete=" + (result.value.capture_complete ? "true" : "false"));
     if (result.value.mapped_regions != 0) {
         const std::string warning =
             "MEM_MAPPED bytes were captured as data; shared-section relationships are not preserved";
+        std::cerr << "Warning: " << warning << ".\n";
+        Log("warning " + warning);
+    }
+    if (!result.value.handles_metadata_complete) {
+        const std::string warning =
+            "some process handle metadata could not be queried; handles are recorded for inspection only and cannot be restored";
         std::cerr << "Warning: " << warning << ".\n";
         Log("warning " + warning);
     }

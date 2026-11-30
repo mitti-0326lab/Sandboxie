@@ -24,6 +24,12 @@ struct MemorySnapshotOptions {
     std::uint32_t max_threads{4096};
     // Bound the loaded-image metadata inventory.
     std::uint32_t max_modules{4096};
+    // Bound handle metadata captured from the system extended handle table.
+    std::uint32_t max_handles{4096};
+    // Run each object metadata query on a worker with a per-handle timeout.
+    std::uint32_t handle_query_timeout_ms{1000};
+    // Bound total handle enumeration and object metadata-query time.
+    std::uint32_t handle_capture_timeout_ms{30000};
 };
 
 struct MemorySnapshotSummary {
@@ -44,16 +50,20 @@ struct MemorySnapshotSummary {
     std::uint64_t system_bytes_excluded{0};
     std::uint64_t thread_count{0};
     std::uint64_t module_count{0};
+    std::uint64_t handle_count{0};
     bool capture_complete{false};
     bool thread_contexts_saved{false};
     bool modules_saved{false};
+    bool handles_saved{false};
+    bool handles_metadata_complete{false};
     // The capture still cannot be restored: handles, boot identity, and complete
     // address-layout validation for a fresh process are not implemented.
     bool restore_ready{false};
 };
 
-// Captures committed MEM_PRIVATE, writable MEM_IMAGE, and committed MEM_MAPPED bytes
-// from a process that the caller has already opened with query/read/suspend rights.
+// Captures committed MEM_PRIVATE, writable MEM_IMAGE, and committed MEM_MAPPED bytes,
+// thread contexts, loaded-module inventory, and best-effort handle metadata from a
+// process opened with query/read/suspend and PROCESS_DUP_HANDLE rights.
 // Mapped-section sharing is not preserved. Fully readable zero pages are recorded in
 // metadata and left as sparse holes when the destination filesystem supports sparse files.
 // The API rejects the current process, suspends the target during capture, resumes it

@@ -113,15 +113,18 @@ int wmain(int argc, wchar_t** argv) {
     std::wstring report_path;
     std::wstring append_path;
     std::wstring exit_file;
+    std::wstring held_handle_path;
     unsigned long seconds = 0;
     bool allocate_memory_marker = false;
     for (int i = 1; i < argc; ++i) {
         const std::wstring argument = argv[i];
-        if ((argument == L"--spike-report" || argument == L"--file" || argument == L"--seconds" || argument == L"--exit-on-file") && i + 1 < argc) {
+        if ((argument == L"--spike-report" || argument == L"--file" || argument == L"--seconds" ||
+             argument == L"--exit-on-file" || argument == L"--hold-handle") && i + 1 < argc) {
             const std::wstring value = argv[++i];
             if (argument == L"--spike-report") report_path = value;
             else if (argument == L"--file") append_path = value;
             else if (argument == L"--exit-on-file") exit_file = value;
+            else if (argument == L"--hold-handle") held_handle_path = value;
             else {
                 try {
                     if (value.empty() || std::any_of(value.begin(), value.end(),
@@ -135,7 +138,7 @@ int wmain(int argc, wchar_t** argv) {
         } else if (argument == L"--memory-marker") {
             allocate_memory_marker = true;
         } else {
-            std::wcerr << L"Usage: SbxStateTestT1|T2 [--spike-report FILE] [--file FILE] [--seconds N] [--memory-marker] [--exit-on-file PATH]\n";
+            std::wcerr << L"Usage: SbxStateTestT1|T2 [--spike-report FILE] [--file FILE] [--seconds N] [--memory-marker] [--exit-on-file PATH] [--hold-handle PATH]\n";
             return 2;
         }
     }
@@ -162,6 +165,20 @@ int wmain(int argc, wchar_t** argv) {
 #else
     (void)append_path;
 #endif
+
+    HANDLE held_handle = INVALID_HANDLE_VALUE;
+    if (!held_handle_path.empty()) {
+        held_handle = CreateFileW(held_handle_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        LARGE_INTEGER position{};
+        position.QuadPart = 7;
+        if (held_handle == INVALID_HANDLE_VALUE || !SetFilePointerEx(held_handle, position, nullptr, FILE_BEGIN)) {
+            if (held_handle != INVALID_HANDLE_VALUE) CloseHandle(held_handle);
+            std::wcerr << L"Could not open or position the held-handle fixture.\n";
+            return 1;
+        }
+    }
 
     void* marker_allocation = nullptr;
     void* unreadable_allocation = nullptr;
@@ -253,5 +270,6 @@ int wmain(int argc, wchar_t** argv) {
     if (zero_allocation != nullptr) VirtualFree(zero_allocation, 0, MEM_RELEASE);
     if (mapped_allocation != nullptr) UnmapViewOfFile(mapped_allocation);
     if (mapped_section != nullptr) CloseHandle(mapped_section);
+    if (held_handle != INVALID_HANDLE_VALUE) CloseHandle(held_handle);
     return 0;
 }

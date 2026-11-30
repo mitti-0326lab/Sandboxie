@@ -93,7 +93,13 @@ int wmain(int argc, wchar_t** argv) {
     Check(!ec, "create temporary test directory");
     if (ec) return 1;
 
-    std::wstring command = L"\"" + fs::path(argv[1]).wstring() + L"\" --memory-marker --exit-on-file exit.now";
+    const fs::path held_handle_path = root / L"held-handle.txt";
+    {
+        std::ofstream held_fixture(held_handle_path, std::ios::binary);
+        held_fixture << "0123456789abcdef";
+    }
+    std::wstring command = L"\"" + fs::path(argv[1]).wstring() + L"\" --memory-marker --exit-on-file \"" +
+        (root / L"exit.now").wstring() + L"\" --hold-handle \"" + held_handle_path.wstring() + L"\"";
     std::vector<wchar_t> mutable_command(command.begin(), command.end());
     mutable_command.push_back(L'\0');
     STARTUPINFOW startup{};
@@ -109,9 +115,9 @@ int wmain(int argc, wchar_t** argv) {
 
     Sleep(700);
     HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION |
-                                     PROCESS_VM_READ | PROCESS_SUSPEND_RESUME,
+                                     PROCESS_VM_READ | PROCESS_SUSPEND_RESUME | PROCESS_DUP_HANDLE,
                                  FALSE, child.dwProcessId);
-    Check(process != nullptr, "open child with query/read/suspend rights");
+    Check(process != nullptr, "open child with query/read/suspend/duplicate-handle rights");
     if (process != nullptr) {
         const fs::path snapshot_path = root / L"capture";
         if (IsUnsupportedWow64Capture()) {
@@ -133,6 +139,8 @@ int wmain(int argc, wchar_t** argv) {
                       "capture reports saved suspended-thread contexts");
                 Check(capture.value.modules_saved && capture.value.module_count > 0,
                       "capture reports a saved loaded-module inventory");
+                Check(capture.value.handles_saved && capture.value.handle_count > 0,
+                      "capture reports a saved process handle inventory");
                 Check(!capture.value.restore_ready, "capture is explicitly not restore-ready");
                 Check(fs::exists(snapshot_path / L"regions.json"), "capture publishes regions.json");
                 Check(fs::exists(snapshot_path / L"regions" / L"region-000000.bin"), "capture publishes region data");
@@ -143,6 +151,8 @@ int wmain(int argc, wchar_t** argv) {
                       "capture publishes the target thread's binary CONTEXT record");
                 Check(fs::exists(snapshot_path / L"modules.json"),
                       "capture publishes a separate loaded-module inventory");
+                Check(fs::exists(snapshot_path / L"handles.json"),
+                      "capture publishes handles.json");
                 bool marker_found = false;
                 bool image_marker_found = false;
                 bool mapped_marker_found = false;
@@ -169,8 +179,9 @@ int wmain(int argc, wchar_t** argv) {
                 Check(metadata.find("\"restore_ready\":false") != std::string::npos,
                       "metadata forbids restore use");
                 Check(metadata.find("\"thread_contexts_saved\":true") != std::string::npos &&
-                          metadata.find("\"modules_saved\":true") != std::string::npos,
-                      "metadata records saved thread contexts and module inventory");
+                          metadata.find("\"modules_saved\":true") != std::string::npos &&
+                          metadata.find("\"handles_saved\":true") != std::string::npos,
+                      "metadata records saved thread contexts, module inventory, and handles");
                 Check(metadata.find("\"capture_policy\":\"capture_committed_private_bytes\"") != std::string::npos,
                       "metadata marks committed private regions for byte capture");
                 Check(metadata.find("\"type\":\"MEM_IMAGE\"") != std::string::npos &&
@@ -196,6 +207,13 @@ int wmain(int argc, wchar_t** argv) {
                           module_metadata.find("SbxStateTestT1.exe") != std::string::npos &&
                           module_metadata.find("\"size_of_image\":") != std::string::npos,
                       "modules.json records the complete loaded-image inventory");
+                const std::string handles_metadata = ReadText(snapshot_path / L"handles.json");
+                Check(handles_metadata.find("\"format\":\"sbxstate-process-handles\"") != std::string::npos &&
+                          handles_metadata.find("\"object_type\":\"File\"") != std::string::npos,
+                      "handles.json records object types from the suspended process");
+                Check(handles_metadata.find("held-handle.txt") != std::string::npos &&
+                          handles_metadata.find("\"file_position\":7") != std::string::npos,
+                      "handles.json records the held file name and byte position");
                 Check(metadata.find("\"state\":\"MEM_RESERVE\"") != std::string::npos &&
                           metadata.find("\"capture_policy\":\"record_private_reservation_only\"") != std::string::npos,
                       "metadata records the reserved private test region without bytes");
@@ -246,6 +264,7 @@ int wmain(int argc, wchar_t** argv) {
                     bool has_thread_metadata = false;
                     bool has_thread_context = false;
                     bool has_module_metadata = false;
+                    bool has_handle_metadata = false;
                     if (verified.ok) {
                         for (const auto& entry : verified.value.entries) {
                             if (entry.path == "memory/regions.json") has_memory_metadata = true;
@@ -253,11 +272,12 @@ int wmain(int argc, wchar_t** argv) {
                             if (entry.path == "memory/threads.json") has_thread_metadata = true;
                             if (entry.path == "memory/threads/thread-" + std::to_string(child.dwThreadId) + ".bin") has_thread_context = true;
                             if (entry.path == "memory/modules.json") has_module_metadata = true;
+                            if (entry.path == "memory/handles.json") has_handle_metadata = true;
                         }
                     }
                     Check(has_memory_metadata && has_memory_regions && has_thread_metadata &&
-                              has_thread_context && has_module_metadata,
-                          ".sbxstate manifest includes memory, thread contexts, and module inventory");
+                              has_thread_context && has_module_metadata && has_handle_metadata,
+                          ".sbxstate manifest includes memory, thread, module, and handle metadata");
 
                     const fs::path restored_archive = root / L"memory-archive-restored";
                     const auto extracted = sbxstate::ExtractArchive(memory_archive.u8string(), restored_archive.u8string());
@@ -273,6 +293,8 @@ int wmain(int argc, wchar_t** argv) {
                               ".sbxstate preserves the thread CONTEXT blob through extract");
                         Check(ReadText(extracted_memory / L"modules.json") == module_metadata,
                               ".sbxstate preserves modules.json through extract");
+                        Check(ReadText(extracted_memory / L"handles.json") == handles_metadata,
+                              ".sbxstate preserves handles.json through extract");
                         bool archived_marker_found = false;
                         bool archived_image_marker_found = false;
                         bool archived_mapped_marker_found = false;
@@ -296,6 +318,15 @@ int wmain(int argc, wchar_t** argv) {
                     }
                 }
             }
+
+            sbxstate::MemorySnapshotOptions handle_limit{};
+            handle_limit.max_handles = 1;
+            const fs::path handle_limited_path = root / L"handle-limited-capture";
+            const auto handle_limited = sbxstate::CaptureProcessMemorySnapshot(
+                process, handle_limited_path.u8string(), handle_limit);
+            Check(!handle_limited.ok && handle_limited.error.code == sbxstate::ErrorCode::LimitExceeded,
+                  "fail closed when process handle count exceeds its configured limit");
+            Check(!fs::exists(handle_limited_path), "handle-limit failure publishes no snapshot");
 
             sbxstate::MemorySnapshotOptions tiny_limit{};
             tiny_limit.max_captured_bytes = 1;
